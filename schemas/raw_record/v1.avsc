@@ -1,0 +1,20 @@
+{
+  "type": "record",
+  "name": "RawRecord",
+  "namespace": "osv_ingest.raw",
+  "doc": "One OSV record exactly as fetched, wrapped with provenance. The payload is never modified.",
+  "fields": [
+    {"name": "osv_id", "type": "string", "doc": "From the export filename, so even unparseable payloads get a key."},
+    {"name": "ecosystem", "type": "string", "doc": "OSV export name, e.g. PyPI."},
+    {
+      "name": "modified",
+      "type": ["null", {"type": "long", "logicalType": "timestamp-micros"}],
+      "default": null,
+      "doc": "Best-effort read of the payload's modified field; null if it could not be read."
+    },
+    {"name": "fetched_at", "type": {"type": "long", "logicalType": "timestamp-micros"}},
+    {"name": "source", "type": "string", "doc": "Zip path or URL the record came from."},
+    {"name": "ingest_run_id", "type": ["null", "long"], "default": null, "doc": "IngestRun that published it."},
+    {"name": "payload", "type": "string", "doc": "The original OSV JSON, untouched."}
+  ]
+}

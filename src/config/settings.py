@@ -37,7 +37,17 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "ingestion",
 ]
+
+# Kafka and Schema Registry. Required, like the database: fail at startup if unset.
+KAFKA_BOOTSTRAP_SERVERS = os.environ["KAFKA_BOOTSTRAP_SERVERS"]
+SCHEMA_REGISTRY_URL = os.environ["SCHEMA_REGISTRY_URL"]
+# One broker locally; a real cluster would use 3.
+KAFKA_REPLICATION_FACTOR = int(os.environ.get("KAFKA_REPLICATION_FACTOR", "1"))
+
+# The .avsc contract files live at the repo root, beside src/ (copied to /app/schemas).
+AVRO_SCHEMAS_DIR = BASE_DIR.parent / "schemas"
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",

@@ -7,7 +7,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev
 
 FROM python:3.14-slim
-# PYTHONUNBUFFERED: logs reach CloudWatch/docker logs immediately, not on flush.
+# PYTHONUNBUFFERED: logs reach `docker compose logs` immediately, not on flush.
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -16,8 +16,11 @@ WORKDIR /app/src
 RUN useradd --system --no-create-home app
 COPY --from=builder /app/.venv /app/.venv
 COPY src/ /app/src/
+# The Avro contract; settings.AVRO_SCHEMAS_DIR points here.
+COPY schemas/ /app/schemas/
 USER app
 EXPOSE 8000
-# Migrations are deliberately not run here. On ECS they run as a one-off task
-# before rollout; otherwise every starting container races to migrate.
+# Migrations are deliberately not run here: they run once, as
+# `docker compose run --rm web python manage.py migrate`, or every starting
+# container would race to migrate.
 CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--access-logfile", "-"]

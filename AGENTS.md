@@ -1,51 +1,62 @@
 # Agent Notes - OSV Ingestion Project
 
-Pair-programming learning project. The user is new to security and to Django. Discuss, then build in small chunks, and explain the why. Keep README.md (for the user) and this file current as we go.
+Pair-programming learning project. The user is new to security, Django, Avro and modern Kafka (has 5-year-old Kafka knowledge). Discuss, then build in small chunks, and explain the why. Stop after each task: demo, concepts, suggested commit message (`<message>`, imperative, no issue IDs). Never commit for the user. Keep README.md (for the user) and this file current after every task. The plan is `plan.md`; follow it task by task.
 
 ## Goal
 
-Ingest vulnerability feeds from osv.dev. Users pull packages through our API, but security scanning and vulnerability detection happen first. Actual package pulling is secondary. Priorities: ingestion, policy management, observability.
-
-The user starts a Senior SE role on Cloudsmith's Sentinel product (package security/policy), whose stack is Django. The aim is a minimal working understanding of that domain.
+Ingest OSV feeds through Kafka. By the end of the week: hit an endpoint and have a pull blocked by a CVE or MAL record, with an explanation (record, source, severity). Priorities: ingestion, policy management, observability. The user starts a Senior SE role on Cloudsmith's Sentinel product (Django stack).
 
 ## Stack
 
-- Django (not FastAPI; matches the target role) + DRF
-- Postgres (primary store), run via docker compose
-- Celery + Redis (background work), not yet wired
-- Kafka, ClickHouse, OPA/Rego: later
+- Django + DRF, Postgres, Kafka (KRaft, single node), Confluent Schema Registry, Avro via `confluent-kafka` + `fastavro`
+- Later: Celery + Redis (Task 8), OPA/Rego, ClickHouse
+- No ECS. Everything runs through docker compose.
 
 ## Layout
 
 ```
-src/manage.py
-src/config/        # Django project: settings.py, urls.py, wsgi/asgi
-Dockerfile         # uv multi-stage, gunicorn
-docker-compose.yml # web + postgres
-tests/             # pytest-django, mirrors src/
-.env.example       # .env is gitignored; run with `uv run --env-file .env`
+src/config/           # Django project; settings read env, fail loudly
+src/ingestion/        # Django app: IngestRun, sources, publish, runs, provisioning, avro, kafka, commands
+src/osv_pipeline/     # pure Python, no Django/I/O: message models (RawRecord)
+schemas/<type>/vN.avsc  # Avro contract; copied to /app/schemas; settings.AVRO_SCHEMAS_DIR
+tests/                # mirrors src/; tests/ is a package (pythonpath ".") so helpers import
+tests/ingestion/fakes.py  # FakeProducer; import explicitly, no conftest fixtures
+tests/integration/    # @integration marker, deselected by default; needs compose stack
 ```
-
-`web` (gunicorn, non-root) and `postgres` both run in compose. Not a buildable package: no `[build-system]` in pyproject. Checks run on the host via `uv run --env-file .env ...`.
 
 ## Conventions in force
 
-- Config only via env vars (`os.environ[...]`, fail loudly if missing). No secrets in source.
-- loguru for logging, never `print`. Type hints everywhere. Vanilla-arg exceptions (TRY003).
-- No N+1 queries. Thin views, logic in services/managers.
-- ruff (C901, TRY, S, DJ), pyrefly (+django-stubs) and pytest-django are configured in pyproject. All must pass before a commit.
-- Per-file ruff ignores exist only for Django-generated `settings.py` (E501) and `manage.py` (TRY003).
-- Migrations never run at container start (ECS: one-off task). Locally: `docker compose run --rm web python manage.py migrate`.
+- Config only via env vars. Host values in `.env`; compose overrides them for containers (`postgres:5432`, `kafka:9092`, `http://schema-registry:8081`).
+- loguru, type hints, single-line why-docstrings, functions ~10 lines, C901 ≤ 10.
+- **Exceptions carry their message in `__init__`** (ruff TRY003 proper); raise sites are `raise XError() from exc`. For Django's `CommandError`, pass `str(exc)`.
+- Kafka collaborators are injected as Protocols (`ProducerLike`) so tests use fakes.
+- Producers never register schemas (`auto.register.schemas: False`); `ensure_topics` registers and sets `BACKWARD_TRANSITIVE`. New schema versions: add a new `vN.avsc`, keep old ones, every new field has a default, strings not enums.
+- Per-file ruff ignores: `settings.py` E501, `manage.py` TRY003, `**/models.py` RUF012 (Django Meta lists).
+- Bounded pins: next minor for Django-family and 0.x, next major otherwise.
+- Migrations: `docker compose run --rm web python manage.py migrate`, never at container start.
+
+## Decisions (Task 1)
+
+- Raw envelope keys by zip filename stem (verified == `id` for all 27,280 PyPI entries), so unparseable payloads still flow. `modified` is best-effort and nullable; judging records is the processor's job.
+- Added `ingest_run_id` (nullable, default null) to the raw envelope beyond the plan, so Task 4 issues can point back to the publishing run.
+- `IngestRun` has `source` and `error` fields; baseline = a succeeded run with a non-null `cursor_after`.
+- Max record sizes: PyPI 76 KB, Maven 49 KB, Debian 68 KB. Kafka's 1 MB default is fine.
+- `confluent-kafka` 2.16.2 has cp314 manylinux wheels, so no C build.
+- Images: `apache/kafka:4.3.2`, `confluentinc/cp-schema-registry:8.3.3`.
 
 ## Gotchas
 
-- Host port 5432 is already used by another Postgres on this machine. Ours is on **5433**.
-- Don't pipe `docker compose up` into `tail`: it hides the exit code, and Django then connects to whatever else is on the port.
+- Postgres is on host port 5432. An unrelated Postgres once held that port and Django silently connected to it (password auth failed). If 5432 is taken again, compose fails to bind: check `ss -ltnp '( sport = :5432 )'` before pointing `.env` elsewhere.
+- Don't pipe commands whose exit code matters into `grep`/`tail`: the pipe hides it (bit us with `startapp` and `pypi_ingest`).
+- `cp-schema-registry` has no curl/wget. Its healthcheck uses bash `/dev/tcp`.
+- `kafka-avro-console-consumer` logs to stdout; filter for the message line. Use `--formatter-property`, since `--property` is deprecated.
+- Schema IDs are global and never reused; integration tests consume IDs under throwaway subjects.
+- `startapp` must run from `src/` with no pre-existing directory, because an empty `src/ingestion` counts as a namespace package and conflicts.
 
 ## Status
 
-Done: Django + Postgres in compose, migrations applied, `/healthz`, ruff/pyrefly/pytest green.
+Done: Task 1. Kafka and registry in compose, `ensure_topics`, `pypi_ingest --zip`, `IngestRun`. 27,280 records on `osv.raw.pypi`, cursor `2026-12-14 06:00:14.575075+00`. 40 unit + 3 integration tests green.
 
-Next: OSV ingestion app. Discuss the OSV data model first (what an advisory, affected range, and ecosystem are), then design models, then fetch/parse.
+Next: Task 2, the PyPI processor service to `osv.processed` (processed schema v1).
 
-Open items: nothing committed yet. Static files: the admin will be unstyled under gunicorn (no whitenoise/STATIC_ROOT); decide when we want the admin UI. Settings are a single file; split only if it earns it.
+Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; admin unstyled until whitenoise (Task 4); `django-celery-beat` unused (decide in Task 8).
