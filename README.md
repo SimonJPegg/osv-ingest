@@ -14,19 +14,23 @@ Ingests vulnerability data from [osv.dev](https://osv.dev) and gates package pul
 flowchart LR
     OSV[(OSV bucket)] --> PI[pypi_ingest] --> RAW[[osv.raw.pypi]]
     RAW --> PP[PyPI processor] --> PROC[[osv.processed]] --> S[Postgres sink]
+    PP -->|records it can't handle| DLQ[[osv.dlq]] --> S
 ```
 
-Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1).
+Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), then the `pypi-processor` service → `osv.processed`, with failures on `osv.dlq` (Task 2).
 
 ## Running it
 
 ```bash
 cp .env.example .env            # then put real random values in the two secrets
-docker compose up -d --wait     # web, postgres, kafka, schema-registry
+docker compose up -d --wait     # web, pypi-processor, postgres, kafka, schema-registry
 docker compose run --rm web python manage.py migrate        # run once, not at container start
 docker compose run --rm web python manage.py ensure_topics  # topics + schemas; safe to repeat
 uv run --env-file .env python src/manage.py pypi_ingest --zip /tmp/pypi_all.zip
+docker compose logs -f pypi-processor   # one line per batch of up to 500
 ```
+
+The processor runs all the time. `ensure_topics` must have run before it starts, because producers aren't allowed to register schemas. After changing code, `docker compose up -d --build pypi-processor`.
 
 `pypi_ingest --zip` bootstraps an ecosystem once. A second run is refused, because republishing an old export could overwrite newer data.
 
@@ -53,6 +57,15 @@ docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-serv
   --topic osv.raw.pypi --from-beginning --max-messages 1 \
   --formatter-property schema.registry.url=http://localhost:8081 --formatter-property print.key=true \
   --formatter-property key.deserializer=org.apache.kafka.common.serialization.StringDeserializer
+# how far a consumer group has got (LAG = messages not yet committed)
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 \
+  --describe --group osv-processor-pypi
+# replay the raw topic through the processor (stop it first; groups can't be reset while active)
+docker compose stop pypi-processor
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 \
+  --group osv-processor-pypi --topic osv.raw.pypi --reset-offsets --to-earliest --execute
+docker compose start pypi-processor
+# dead letters: the same avro console consumer, with --topic osv.dlq
 # registered schemas and compatibility
 curl localhost:8081/subjects
 curl localhost:8081/config/osv.raw.pypi-value
@@ -63,12 +76,12 @@ curl localhost:8081/config/osv.raw.pypi-value
 | Path | What it is |
 |---|---|
 | `src/config/` | The Django *project*: settings, root URLs, health view |
-| `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, commands |
-| `src/osv_pipeline/` | Plain Python, no Django: message models shared by every stage |
+| `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor loop, dead letters, commands |
+| `src/osv_pipeline/` | Plain Python, no Django, no I/O: message models, OSV parsing, `process()`, one module per ecosystem |
 | `schemas/` | Avro contract files, one per message type and version. Never edit a released one |
 | `tests/` | pytest tests mirroring `src/`; `tests/integration/` needs the compose stack |
 | `Dockerfile` | Multi-stage build; gunicorn as a non-root user |
-| `docker-compose.yml` | `web`, `postgres`, `kafka`, `schema-registry` |
+| `docker-compose.yml` | `web`, `pypi-processor` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry` |
 | `plan.md` | The ingestion plan, task by task |
 
 ## Concepts so far
@@ -87,6 +100,13 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Keys and partitions.** Messages are keyed by OSV ID. The key's hash picks the partition (we have 3, about 9,100 records each), and the same ID always lands on the same partition, which keeps one record's versions in order.
 - **The producer is asynchronous.** `produce()` only queues. Delivery reports arrive via a callback on `poll()`/`flush()`. A run succeeds only when every record is confirmed, otherwise the cursor stays put.
 - **Idempotent producer.** `enable.idempotence` lets the broker drop duplicates caused by the producer's own retries. That isn't the same as transactions, which we don't use.
+- **Consumer groups and committed offsets.** A consumer joins a group (`osv-processor-pypi`), and Kafka shares the topic's partitions among the group's members. The group's progress is stored in Kafka as a *committed offset* per partition: the next offset to read, one past the last one handled. A restart resumes there. Resetting the offsets to the earliest replays the topic.
+- **`auto.offset.reset=earliest`** only applies when a group has no committed offset yet, which is why a new processor starts from the beginning.
+- **Stored offsets vs committed offsets.** The consumer remembers, per partition, one past the last message `consume()` gave you (the *stored* offset). `commit()` with no arguments sends those to Kafka (the *committed* offset). Our code only decides *when* to commit. It never works out *which* offsets.
+- **At-least-once.** The processor consumes a batch of up to 500, produces the results, flushes, and only then commits. A crash before the commit replays the batch, which may produce duplicates but never loses a record. Compacted topics and idempotent sinks make the duplicates harmless. Committing *before* processing would give at-most-once, where a crash loses records.
+- **Batching.** Flushing after every message would mean 27,280 round trips. With one flush per batch the whole PyPI topic took about 5 seconds.
+- **Dead-letter queue.** A record that can't be processed (bad JSON, bytes that aren't Avro, a payload under the wrong key) goes to `osv.dlq` with the stage, the error and its cause, where it came from, and its original bytes. Its offset is committed only once the dead letter is confirmed. Without a DLQ such a record is a *poison pill*: it fails, the batch is retried, it fails again, and the partition never moves on. Infrastructure failures are deliberately *not* dead-lettered: an unconfirmed flush or a registry outage crashes the stage, and the restart retries.
+- **Graceful shutdown.** `docker stop` sends SIGTERM. The processor finishes the batch in hand, then closes the consumer, which leaves the group straight away instead of waiting for Kafka's session timeout.
 
 ### Avro and the Schema Registry
 - **Schema Registry** stores every version of each topic's schema (in a Kafka topic, `_schemas`) and rejects incompatible new versions. Each message starts with a magic byte and a 4-byte schema ID, not the whole schema.
@@ -95,6 +115,8 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Producers don't register schemas.** `ensure_topics` does. A producer with an unregistered schema fails instead of quietly publishing a new version.
 - **Logical types and unions.** `timestamp-micros` is a `long` that libraries convert to a `datetime`. `["null", X]` with `default: null` is an optional field. The null branch must come first for that default to be valid.
 - **Pydantic mirrors the `.avsc`.** Tests fail if the two drift apart.
+- **`bytes` vs `string`.** A dead letter's original value is Avro `bytes`, because the thing that failed may not be valid UTF-8 or valid Avro. JSON couldn't carry it, which is why the processor tests encode dead letters with the real Avro schema.
+- **Schema ID in the bytes.** A dead letter's original value starts with `\x00\x00\x00\x00\x03`: the magic byte, then schema ID 3 (`raw_record/v1`).
 
 ## Documented gaps
 
@@ -102,10 +124,15 @@ curl localhost:8081/config/osv.raw.pypi-value
 - GRADLE's rank and DTLA vs DTSA in Cloudsmith's priority table are unconfirmed: questions for the team.
 - `ensure_topics` creates missing topics but doesn't change the config of existing ones.
 - A process killed mid-run leaves its `IngestRun` as `running`.
+- Dead letters live only in Kafka (30 days) until the sink stores them in Task 4. There's no re-drive command yet.
+- The Task 2 demo planted three bad messages (`DEMO-BROKEN-1`, `DEMO-MISKEYED-1`, `DEMO-GARBAGE-1`) on `osv.raw.pypi`. Compaction keeps them, so a replay dead-letters them again.
+- Tombstones (a null value, Kafka's "delete this key") aren't treated specially. The processor would dead-letter one.
+- The processor has no healthcheck, so `docker compose ps` can't tell "running" from "stuck". Its lag is the signal for now.
 
 ## Status
 
 - [x] Django + Postgres in compose; ruff, pyrefly, pytest-django configured
 - [x] Task 1: Kafka + Schema Registry, raw PyPI ingest from a local zip
-- [ ] Task 2: PyPI processor → `osv.processed`
-- [ ] Tasks 3–9: Postgres sink, issues and admin, identity, affected packages, sync, Celery, Debian
+- [x] Task 2: PyPI processor → `osv.processed`, dead letters → `osv.dlq`
+- [ ] Task 3: Postgres sink
+- [ ] Tasks 4–9: dead letters and issues in the admin, identity, affected packages, sync, Celery, Debian

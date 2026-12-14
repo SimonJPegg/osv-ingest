@@ -5,9 +5,9 @@ Ingest OSV advisories through Kafka, with one ingest job per ecosystem: PyPI now
 
 ## Requirements
 - **Per-ecosystem jobs.** `pypi_ingest` does a bulk bootstrap from a zip and an incremental sync from `modified_id.csv` plus `<id>.json`, publishing to `osv.raw.pypi`. Bulk is a management command run through compose. Sync runs on Celery beat every 5 minutes. The cursor lives in Postgres (`IngestRun`) and advances only when a run succeeds.
-- **Topics.** `osv.raw.<ecosystem>` and `osv.processed` are compacted. `osv.issues` uses time-based retention, with Postgres keeping the permanent copy. 3 partitions and a single broker locally. Keys are plain strings: the OSV ID on raw topics, `<ecosystem>/<osv_id>` on `osv.processed`.
+- **Topics.** `osv.raw.<ecosystem>` and `osv.processed` are compacted. `osv.issues` (14 days) and `osv.dlq` (30 days) use time-based retention, with Postgres keeping the permanent copy. 3 partitions and a single broker locally. Keys are plain strings: the OSV ID on raw topics, `<ecosystem>/<osv_id>` on `osv.processed`.
 - **Avro.**
-  - The raw value is an envelope: OSV ID, ecosystem, `modified`, fetched time, source, and the original JSON as a string. The processed value and the issue value are fully modelled.
+  - The raw value is an envelope: OSV ID, ecosystem, `modified`, fetched time, source, and the original JSON as a string. The processed, issue and dead-letter values are fully modelled.
   - `.avsc` files in the repo are the contract, and every past version is kept. Subjects use `BACKWARD_TRANSITIVE` compatibility, because compacted topics get replayed across all past versions. Every new field has a default. Open-ended values (reason codes, range types, link kinds, event kinds) are strings, never Avro enums.
   - Pydantic is the in-code model, and tests keep it and the `.avsc` in sync.
 - **Processor.** Pure Python with no database. The shared logic computes:
@@ -19,9 +19,10 @@ Ingest OSV advisories through Kafka, with one ingest job per ecosystem: PyPI now
 - **Sink.**
   - Each ecosystem's view of an advisory gets an `AdvisorySource` row (advisory, ecosystem, `modified`, `processor_version`). An ecosystem's affected rows are replaced only when its incoming `(modified, processor_version)` is newer.
   - Advisory-level fields come from the newest `modified` seen across ecosystems.
-  - Withdrawn records are kept. A message that won't deserialise becomes an issue.
-- **Metrics.** `IngestRun` per fetch run (fetched, published and out-of-scope counts, cursor), `SinkBatch` per sink batch (created, updated and unchanged counts, offset range), `IngestIssue` per problem (reasons: `parse_error`, `unknown_prefix`, `no_purl`, `invalid_purl`, `fetch_error`, `feed_line_malformed`, `deserialisation_error`), and structured loguru lines. All of them are visible in the Django admin.
+  - Withdrawn records are kept. A message the sink can't decode or write is dead-lettered.
+- **Metrics.** `IngestRun` per fetch run (fetched, published and out-of-scope counts, cursor), `SinkBatch` per sink batch (created, updated and unchanged counts, offset range), `IngestIssue` per caveat on a record that went through (reasons: `unknown_prefix`, `no_purl`, `invalid_purl`, `fetch_error`, `feed_line_malformed`), `DeadLetter` per message a stage could not handle, and structured loguru lines. All of them are visible in the Django admin.
 - **Republish guard.** `--zip` only bootstraps an ecosystem with no baseline. A downloaded bulk load counts as a rebuild. Bulk and sync for one ecosystem never overlap, enforced by a Postgres advisory lock.
+- **Dead-letter queue (added in Task 2).** One `osv.dlq` topic for every stage. A dead letter carries the stage, error type, message and cause, source topic/partition/offset, the original key and value bytes verbatim, OSV ID and ecosystem when known, and the time. A message's offset is committed only once it is confirmed on its output topic or on `osv.dlq`. Per-record failures (undecodable bytes, bad JSON, id/key mismatch, unencodable output) are dead-lettered; infrastructure failures (unconfirmed flush, broker errors, registry outages) are not, and crash the stage to be retried. Data-quality caveats on records that did go through stay on `osv.issues`.
 - **Delivery.** At-least-once with idempotent consumers. Offsets are committed only after the producer flushes or the database commits. No Kafka transactions.
 - **Documented gap.** There's no per-record history, so we can't yet reproduce past decisions. We'll come back to it.
 
@@ -50,16 +51,18 @@ flowchart LR
     PP --> PROC[[osv.processed<br/>key: ecosystem/osv_id]]
     DP --> PROC
     PP --> ISS[[osv.issues]]
+    PP --> DLQ[[osv.dlq]]
     DP --> ISS
     PROC --> S[Postgres sink]
     ISS --> S
+    DLQ --> S
     PROC -.later.-> CH[ClickHouse sink]
     SR[(Schema Registry)] -.schemas.- RAWP & PROC & ISS
 ```
 
 | Unit | Holds | Rule |
 |---|---|---|
-| `schemas/` | `.avsc` per message type, one file per version (`raw_record/v1.avsc`, `processed_advisory/v1..v3.avsc`, `ingest_issue/v1.avsc`) | The contract. Every new field has a default |
+| `schemas/` | `.avsc` per message type, one file per version (`raw_record/v1.avsc`, `processed_advisory/v1..v3.avsc`, `dead_letter/v1.avsc`, `ingest_issue/v1.avsc`) | The contract. Every new field has a default |
 | `src/osv_pipeline/` | OSV input models, message models, `identity.py`, `purls.py`, shared processing, `ecosystems/pypi.py` (later `debian.py`) | Plain Python. No Django, no I/O |
 | `src/advisories/` (Django app) | `Advisory`, `AdvisorySource`, `AdvisoryLink`, `GroupMembership`, `AffectedPackage`, `AffectedRange`, `Severity`, admin | Read by this week's matching |
 | `src/ingestion/` (Django app) | `IngestRun`, `SinkBatch`, `IngestIssue`, fetch sources, Kafka loops, Avro serialisation, sink, management commands, Celery tasks, admin | Depends on the other two, never the reverse |
@@ -89,33 +92,35 @@ Every task ends with ruff, pyrefly and pytest passing, README (concepts covered)
   - Integration marker: the schema registers.
 - **Demo:** load `/tmp/pypi_all.zip`. Count about 27,280 messages on the topic, read one with the registry image's Avro console consumer, and look at the registered schema through the registry's REST API.
 
-### Task 2: PyPI processor to `osv.processed`
+### Task 2: PyPI processor to `osv.processed`, with the DLQ (done)
 - **Objective:** a long-running `pypi-processor` compose service turns raw messages into processed schema v1.
 - **Guidance:**
-  - Write `processed_advisory/v1.avsc` with the top-level fields (OSV ID, ecosystem, `modified`, `published`, `withdrawn`, summary, details, `schema_version`, `processor_version`) and its Pydantic mirror.
+  - Write `processed_advisory/v1.avsc` with the top-level fields (OSV ID, ecosystem, `modified`, `published`, `withdrawn`, summary, details, `schema_version`, `processor_version`, plus `payload`, the original JSON, which the sink needs) and its Pydantic mirror.
   - `process()` is pure and raises `RecordParseError`.
   - The loop reads `osv.raw.pypi` in its own consumer group and publishes with key `PyPI/<osv_id>`. It flushes, then commits offsets.
-  - Parse failures are logged and their offsets committed. They become issues in Task 4.
-- **Tests:** parsing fixtures (the Django GHSA, a nanosecond `modified`, a missing `id`); with fakes, offsets commit only after a successful flush, and a crash before the commit reprocesses the message.
-- **Demo:** the service drains the raw topic. Read a processed message with the console consumer. Restart the service and see that it resumes from its committed offset.
+  - Write `dead_letter/v1.avsc` and create `osv.dlq`. Per-record failures are dead-lettered in the same batch, and offsets are committed only after both outputs flush.
+- **Tests:** parsing fixtures (the Django GHSA, a nanosecond `modified`, a withdrawn record, a missing `id`); with fakes, offsets commit only after a successful flush, a crash before the commit reprocesses the message, and each per-record failure lands on `osv.dlq` with its original bytes.
+- **Demo:** the service drains the raw topic. Read a processed message with the console consumer. Plant bad messages and read their dead letters. Restart the service and see that it resumes from its committed offset.
 
 ### Task 3: Postgres sink
 - **Objective:** a `postgres-sink` service stores processed advisories.
 - **Guidance:**
   - Add `Advisory` (unique `osv_id`, top-level fields, `raw`) and `AdvisorySource` (advisory, ecosystem, `modified`, `processor_version`) with a migration.
-  - The sink reads `osv.processed` in batches, one transaction per batch, applying the `AdvisorySource` rule and the newest-`modified` rule for advisory-level fields. It commits offsets after the database commit.
+  - The sink reads `osv.processed` in batches, one transaction per batch, applying the `AdvisorySource` rule and the newest-`modified` rule for advisory-level fields. It commits offsets after the database commit. A message it can't decode or write is dead-lettered (stage `postgres-sink`), reusing `ingestion/dlq.py` and `ingestion/loop.py`.
 - **Tests:** created, unchanged on a replay, updated when newer, ignored when older, and updated on a higher `processor_version` alone. Two ecosystems for the same OSV ID give one `Advisory` and two `AdvisorySource` rows. A crash between the database commit and the offset commit reprocesses without duplicating rows. The withdrawn timestamp is stored.
 - **Demo:** about 27,280 advisories in `psql`. Empty the tables, reset the sink's consumer group with Kafka's CLI, and watch the data return without touching OSV or the processor. Read the migration together.
 
-### Task 4: Issues, metrics and the admin
+### Task 4: Dead letters, issues, metrics and the admin
 - **Objective:** every problem is a row, and every run and batch is visible.
 - **Guidance:**
-  - Write `ingest_issue/v1.avsc` (OSV ID, ecosystem, stage, reason as a string, detail, time, nullable run ID). Bad JSON and failed parses are published to `osv.issues`.
-  - The sink consumes `osv.issues` into `IngestIssue` and writes a `SinkBatch` per batch with counters and an offset range. A message that won't deserialise becomes a `deserialisation_error` issue.
-  - Admin for runs, batches, issues and advisories, with filters by reason and status.
+  - The sink consumes `osv.dlq` into a `DeadLetter` table (every field, original bytes included) and `osv.issues` into `IngestIssue`.
+  - Write `ingest_issue/v1.avsc` (OSV ID, ecosystem, stage, reason as a string, detail, time, nullable run ID) for caveats on records that went through. It is first used in Tasks 5 and 6.
+  - The sink writes a `SinkBatch` per batch with counters and an offset range.
+  - Admin for runs, batches, dead letters, issues and advisories, with filters by stage, error type, reason and status.
+  - Decide whether to add a re-drive command (send a fixed dead letter back to its source topic) now that there are real ones to practise on.
   - Add whitenoise and `STATIC_ROOT`. `collectstatic` runs in the Dockerfile with build-only dummy env values, because settings refuses to start without them. The user creates a superuser.
-- **Tests:** a corrupt raw entry ends up as an `IngestIssue` row; batch counters add up; an undeserialisable processed message becomes an issue and the batch carries on.
-- **Demo:** plant bad records in a test zip and follow them from `IngestRun` through `osv.issues` to `IngestIssue` in the admin.
+- **Tests:** a dead letter ends up as a `DeadLetter` row with its bytes intact; a replayed dead letter isn't stored twice; batch counters add up; an undecodable message on `osv.dlq` itself is logged loudly and skipped, so the DLQ can never dead-letter into itself.
+- **Demo:** follow Task 2's planted bad records from `osv.dlq` to the admin, error and original bytes included.
 
 ### Task 5: Identity, as schema v2
 - **Objective:** answer "which records describe CVE-X, and how authoritative is each?" while evolving the schema safely.

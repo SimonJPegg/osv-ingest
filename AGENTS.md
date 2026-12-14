@@ -16,11 +16,14 @@ Ingest OSV feeds through Kafka. By the end of the week: hit an endpoint and have
 
 ```
 src/config/           # Django project; settings read env, fail loudly
-src/ingestion/        # Django app: IngestRun, sources, publish, runs, provisioning, avro, kafka, commands
-src/osv_pipeline/     # pure Python, no Django/I/O: message models (RawRecord)
+src/ingestion/        # Django app: IngestRun, sources, publish, runs, provisioning, avro, kafka,
+                      #   loop (consume-until-stopped), processor, dlq, jobs (real wiring), commands
+src/osv_pipeline/     # pure Python, no Django/I/O: messages (RawRecord, ProcessedAdvisory, DeadLetter),
+                      #   schema (OsvRecord), process(), ecosystems/<eco>.py (ProcessorSpec + version)
 schemas/<type>/vN.avsc  # Avro contract; copied to /app/schemas; settings.AVRO_SCHEMAS_DIR
 tests/                # mirrors src/; tests/ is a package (pythonpath ".") so helpers import
-tests/ingestion/fakes.py  # FakeProducer; import explicitly, no conftest fixtures
+tests/ingestion/fakes.py  # FakeProducer, FakeConsumer (serves from committed offsets, so
+                          #   passing .committed to a new one simulates a restart); import explicitly
 tests/integration/    # @integration marker, deselected by default; needs compose stack
 ```
 
@@ -29,7 +32,10 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 - Config only via env vars. Host values in `.env`; compose overrides them for containers (`postgres:5432`, `kafka:9092`, `http://schema-registry:8081`).
 - loguru, type hints, single-line why-docstrings, functions ~10 lines, C901 ≤ 10.
 - **Exceptions carry their message in `__init__`** (ruff TRY003 proper); raise sites are `raise XError() from exc`. For Django's `CommandError`, pass `str(exc)`.
-- Kafka collaborators are injected as Protocols (`ProducerLike`) so tests use fakes.
+- Kafka collaborators are injected as Protocols (`ProducerLike`, `ConsumerLike`) so tests use fakes. Real wiring lives only in `ingestion/jobs.py`.
+- Stages: consume batch → route each message to an `Outbound` (output topic or `osv.dlq`) → `send_and_flush` once → bare `consumer.commit(asynchronous=False)` only if complete. We decide *when* to commit; librdkafka's stored offsets (`enable.auto.offset.store`, set explicitly) decide *which*. Don't compute offsets by hand unless processing stops being one synchronous batch at a time. Per-record failures are dead-lettered; infrastructure failures raise and the service restarts (`restart: unless-stopped`).
+- Bump a processor's `version` in `osv_pipeline/ecosystems/<eco>.py` whenever its output changes.
+- No positional tuples as records: use frozen Pydantic models (`MessagePosition`, `DeliveryTracker`, test `Produced`, test `PartitionRef`). Frozen models are hashable, so they can key dicts. Tuples only for homogeneous immutable sequences (`tuple[TopicSpec, ...]`). Non-Pydantic field types need `arbitrary_types_allowed`.
 - Producers never register schemas (`auto.register.schemas: False`); `ensure_topics` registers and sets `BACKWARD_TRANSITIVE`. New schema versions: add a new `vN.avsc`, keep old ones, every new field has a default, strings not enums.
 - Per-file ruff ignores: `settings.py` E501, `manage.py` TRY003, `**/models.py` RUF012 (Django Meta lists).
 - Bounded pins: next minor for Django-family and 0.x, next major otherwise.
@@ -53,10 +59,25 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 - Schema IDs are global and never reused; integration tests consume IDs under throwaway subjects.
 - `startapp` must run from `src/` with no pre-existing directory, because an empty `src/ingestion` counts as a namespace package and conflicts.
 
+## Decisions (Task 2)
+
+- DLQ added at the user's request: one `osv.dlq` (30 days, delete policy) with a `stage` field; error details in the Avro value (`dead_letter/v1`), original key/value as Avro `bytes`. Kept separate from `osv.issues`, which is for caveats on records that went through. `parse_error`/`deserialisation_error` issue reasons are gone; those are dead letters.
+- Processed v1 carries `payload` (the original JSON) beyond the plan's field list, because the sink only reads `osv.processed`.
+- `send_and_flush(Outbound...)` added beside Task 1's `publish_records`, which is unchanged (see Boy Scout).
+- `make_producer(client_id)` now takes a client id.
+- Processor: group `osv-processor-pypi`, `enable.auto.commit=False`, `auto.offset.reset=earliest`, batches of 500, poll timeout 1 s.
+
+## Gotchas (Task 2)
+
+- Avro body errors come from fastavro unwrapped (`EOFError`, `ValueError`); only framing errors are confluent `SerializationError`. `avro.py` wraps both into our own exceptions.
+- `kafka-consumer-groups --reset-offsets` refuses while the group has active members: stop the service first.
+- JSON can't carry a dead letter's non-UTF-8 bytes; tests encode dead letters with fastavro and the real `.avsc`.
+- confluent `Message(...)` is constructible, so fakes return real `Message` objects.
+
 ## Status
 
-Done: Task 1. Kafka and registry in compose, `ensure_topics`, `pypi_ingest --zip`, `IngestRun`. 27,280 records on `osv.raw.pypi`, cursor `2026-12-14 06:00:14.575075+00`. 40 unit + 3 integration tests green.
+Done: Tasks 1 and 2. `pypi-processor` drained 27,280 raw records to `osv.processed` in about 5 s (55 batches, 0 dead letters from real data). Three planted demo records (`DEMO-*`) sit on `osv.raw.pypi` and their dead letters on `osv.dlq`. 93 unit + 5 integration tests green.
 
-Next: Task 2, the PyPI processor service to `osv.processed` (processed schema v1).
+Next: Task 3, the Postgres sink (reuse `loop.run_until_stopped` and `dlq.dead_letter`).
 
-Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; admin unstyled until whitenoise (Task 4); `django-celery-beat` unused (decide in Task 8).
+Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; admin unstyled until whitenoise (Task 4); `django-celery-beat` unused (decide in Task 8); dead letters only in Kafka until Task 4, no re-drive; tombstones not special-cased; processor has no healthcheck.

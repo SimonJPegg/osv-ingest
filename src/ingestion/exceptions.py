@@ -19,10 +19,10 @@ class PublishIncompleteError(Exception):
 
 
 class MessageSerialisationError(Exception):
-    """The Avro serialiser produced no bytes for a message."""
+    """A message could not be encoded as Avro against its topic's schema."""
 
     def __init__(self) -> None:
-        super().__init__("serialiser produced no bytes")
+        super().__init__("message could not be serialised")
 
 
 class SchemaNotFoundError(Exception):
@@ -30,3 +30,17 @@ class SchemaNotFoundError(Exception):
 
     def __init__(self) -> None:
         super().__init__("no .avsc file for that schema reference")
+
+
+class MessageDeserialisationError(Exception):
+    """A Kafka message's bytes could not be decoded into the expected model."""
+
+    def __init__(self) -> None:
+        super().__init__("message could not be deserialised")
+
+
+class MissingMessagePositionError(Exception):
+    """A consumed message lacked a topic, partition or offset, so can't be committed."""
+
+    def __init__(self) -> None:
+        super().__init__("message has no topic, partition or offset")

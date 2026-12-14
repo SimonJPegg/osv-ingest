@@ -60,6 +60,7 @@ def test_topics_are_requested_with_their_config() -> None:
         "osv.raw.pypi": "compact",
         "osv.processed": "compact",
         "osv.issues": "delete",
+        "osv.dlq": "delete",
     }
     assert {t.num_partitions for t in admin.requested} == {3}
 
@@ -89,8 +90,13 @@ def test_every_subject_checks_all_past_versions() -> None:
         "osv.raw.pypi-value": "BACKWARD_TRANSITIVE",
         "osv.processed-value": "BACKWARD_TRANSITIVE",
         "osv.issues-value": "BACKWARD_TRANSITIVE",
+        "osv.dlq-value": "BACKWARD_TRANSITIVE",
     }
-    assert registry.registered == ["osv.raw.pypi-value"]
+    assert registry.registered == [
+        "osv.raw.pypi-value",
+        "osv.processed-value",
+        "osv.dlq-value",
+    ]
 
 
 def test_the_raw_schema_loads_from_the_schemas_dir() -> None:

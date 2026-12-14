@@ -1,0 +1,20 @@
+{
+  "type": "record",
+  "name": "DeadLetter",
+  "namespace": "osv_ingest.dlq",
+  "doc": "A message a pipeline stage could not handle, kept verbatim with why and where.",
+  "fields": [
+    {"name": "stage", "type": "string", "doc": "Which stage gave up, e.g. pypi-processor."},
+    {"name": "error_type", "type": "string", "doc": "Exception class name, e.g. RecordParseError."},
+    {"name": "error_message", "type": "string"},
+    {"name": "error_detail", "type": ["null", "string"], "default": null, "doc": "The underlying cause, e.g. the validation error."},
+    {"name": "source_topic", "type": "string"},
+    {"name": "source_partition", "type": "int"},
+    {"name": "source_offset", "type": "long"},
+    {"name": "original_key", "type": ["null", "bytes"], "default": null, "doc": "Verbatim, so a re-drive can write it back unchanged."},
+    {"name": "original_value", "type": ["null", "bytes"], "default": null, "doc": "Verbatim, even when it isn't valid Avro."},
+    {"name": "osv_id", "type": ["null", "string"], "default": null},
+    {"name": "ecosystem", "type": ["null", "string"], "default": null},
+    {"name": "failed_at", "type": {"type": "long", "logicalType": "timestamp-micros"}}
+  ]
+}

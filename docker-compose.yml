@@ -1,15 +1,20 @@
+# Shared by every service built from this repo's image. `x-` keys are ignored by
+# compose itself; `<<: *app` merges this block into a service.
+x-app: &app
+  build: .
+  image: osv-ingest:dev
+  env_file: .env
+  environment:
+    # Inside the compose network services are reached by name on their internal
+    # ports. The .env values (localhost, 9094, ...) are only right for host tools.
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    SCHEMA_REGISTRY_URL: http://schema-registry:8081
+
 services:
   web:
-    build: .
-    env_file: .env
-    environment:
-      # Inside the compose network Postgres is reached by service name on its
-      # internal port. .env's POSTGRES_HOST=localhost is only right for host tools.
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: "5432"
-      # Same pattern for Kafka and the registry: service names inside compose.
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+    <<: *app
     ports:
       - "8000:8000"
     depends_on:
@@ -23,6 +28,17 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+
+  pypi-processor:
+    <<: *app
+    command: ["python", "manage.py", "pypi_process"]
+    # A crash (e.g. an unconfirmed batch) restarts it; it resumes at the last commit.
+    restart: unless-stopped
+    # docker stop sends SIGTERM; allow time to finish the batch in hand.
+    stop_grace_period: 30s
+    depends_on:
+      schema-registry:
+        condition: service_healthy
 
   postgres:
     image: postgres:17

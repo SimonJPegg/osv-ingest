@@ -1,9 +1,11 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from ingestion.publish import publish_records
+import pytest
+
+from ingestion.publish import Outbound, publish_records, send_and_flush
 from osv_pipeline.messages import RawRecord
-from tests.ingestion.fakes import FakeProducer
+from tests.ingestion.fakes import FakeProducer, Produced
 
 
 def record(osv_id: str, modified: datetime | None) -> RawRecord:
@@ -44,9 +46,7 @@ def test_messages_are_keyed_by_osv_id_on_the_given_topic() -> None:
     publish(producer, three_records())
 
     assert producer.sent == [
-        ("osv.raw.pypi", "A", b"A"),
-        ("osv.raw.pypi", "B", b"B"),
-        ("osv.raw.pypi", "C", b"C"),
+        Produced(topic="osv.raw.pypi", key=key, value=key.encode()) for key in "ABC"
     ]
 
 
@@ -82,7 +82,7 @@ def test_a_full_local_queue_is_retried_once() -> None:
 
     outcome = publish(producer, three_records())
 
-    assert [key for _, key, _ in producer.sent] == ["A", "B", "C"]
+    assert [message.key for message in producer.sent] == ["A", "B", "C"]
     assert outcome.complete
 
 
@@ -95,3 +95,57 @@ def test_an_empty_batch_is_complete_with_no_cursor() -> None:
         True,
         None,
     )
+
+
+def outbound(topic: str, key: str) -> Outbound:
+    """An already-encoded message for send_and_flush."""
+    return Outbound(topic=topic, key=key, value=key.encode())
+
+
+def test_send_and_flush_spans_topics_with_one_flush() -> None:
+    """Processed messages and dead letters share a batch and its confirmation."""
+    producer = FakeProducer()
+
+    report = send_and_flush(
+        [outbound("osv.processed", "PyPI/A"), outbound("osv.dlq", "B")],
+        producer=producer,
+    )
+
+    assert producer.sent == [
+        Produced(topic="osv.processed", key="PyPI/A", value=b"PyPI/A"),
+        Produced(topic="osv.dlq", key="B", value=b"B"),
+    ]
+    assert (report.published, report.complete) == (2, True)
+
+
+@pytest.mark.parametrize(
+    ("producer", "failed", "undelivered"),
+    [
+        (FakeProducer(fail_keys=frozenset({"B"})), 1, 0),
+        (FakeProducer(undelivered=1), 0, 1),
+    ],
+    ids=["rejected", "timed-out"],
+)
+def test_send_and_flush_reports_shortfalls(
+    producer: FakeProducer, failed: int, undelivered: int
+) -> None:
+    """Either kind of shortfall makes the report incomplete."""
+    report = send_and_flush(
+        [outbound("osv.processed", "A"), outbound("osv.dlq", "B")], producer=producer
+    )
+
+    assert (report.failed, report.undelivered, report.complete) == (
+        failed,
+        undelivered,
+        False,
+    )
+
+
+def test_a_second_flush_does_not_recount_deliveries() -> None:
+    """Each batch's report covers only its own messages."""
+    producer = FakeProducer()
+    send_and_flush([outbound("t", "A")], producer=producer)
+
+    report = send_and_flush([outbound("t", "B")], producer=producer)
+
+    assert report.published == 1

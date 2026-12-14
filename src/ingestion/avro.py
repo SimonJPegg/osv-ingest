@@ -2,12 +2,20 @@ from collections.abc import Callable
 from pathlib import Path
 
 from confluent_kafka.schema_registry import SchemaRegistryClient
-from confluent_kafka.schema_registry.avro import AvroSerializer
-from confluent_kafka.serialization import MessageField, SerializationContext
+from confluent_kafka.schema_registry.avro import AvroDeserializer, AvroSerializer
+from confluent_kafka.serialization import (
+    MessageField,
+    SerializationContext,
+    SerializationError,
+)
 from django.conf import settings
 from pydantic import BaseModel
 
-from ingestion.exceptions import MessageSerialisationError, SchemaNotFoundError
+from ingestion.exceptions import (
+    MessageDeserialisationError,
+    MessageSerialisationError,
+    SchemaNotFoundError,
+)
 
 type Serialise = Callable[[BaseModel], bytes]
 
@@ -37,9 +45,33 @@ def avro_serialiser(
     context = SerializationContext(topic, MessageField.VALUE)
 
     def serialise(message: BaseModel) -> bytes:
-        encoded = serializer(message.model_dump(), context)
+        try:
+            encoded = serializer(message.model_dump(), context)
+        # SerializationError: confluent's own. ValueError/TypeError: fastavro
+        # rejecting a value against the schema. Registry outages are none of these.
+        except (SerializationError, ValueError, TypeError) as exc:
+            raise MessageSerialisationError() from exc
         if encoded is None:
             raise MessageSerialisationError()
         return encoded
 
     return serialise
+
+
+def avro_deserialiser[M: BaseModel](
+    client: SchemaRegistryClient, model: type[M], topic: str
+) -> Callable[[bytes | None], M]:
+    """Decode registry-framed Avro into a model, using the writer's schema by ID."""
+    deserializer = AvroDeserializer(client)
+    context = SerializationContext(topic, MessageField.VALUE)
+
+    def deserialise(data: bytes | None) -> M:
+        try:
+            return model.model_validate(deserializer(data, context))
+        # SerializationError: bad framing. EOFError/ValueError: fastavro body errors,
+        # which confluent doesn't wrap. ValidationError is a ValueError. Registry
+        # outages are none of these, so they still crash the stage and get retried.
+        except (SerializationError, EOFError, ValueError) as exc:
+            raise MessageDeserialisationError() from exc
+
+    return deserialise
