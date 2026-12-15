@@ -1,4 +1,4 @@
-from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.db import models
 from django.db.models.fields.json import KeyTransform
 
@@ -26,6 +26,11 @@ class Advisory(models.Model):
         indexes = [
             GinIndex(KeyTransform("aliases", "raw"), name="advisory_aliases_gin"),
             GinIndex(KeyTransform("upstream", "raw"), name="advisory_upstream_gin"),
+            # jsonb_path_ops is smaller and faster than the default, and we only use @>.
+            GinIndex(
+                OpClass(KeyTransform("affected", "raw"), name="jsonb_path_ops"),
+                name="advisory_affected_gin",
+            ),
         ]
 
     def __str__(self) -> str:

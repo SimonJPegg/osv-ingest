@@ -34,6 +34,11 @@ def source_prefix(osv_id: str) -> str:
 def group_keys(
     osv_id: str, aliases: Iterable[str], upstream: Iterable[str]
 ) -> tuple[str, ...]:
-    """The IDs that tie records about one vulnerability together, without related."""
-    keys = {osv_id, *aliases, *upstream}
-    return tuple(sorted(key for key in keys if key))
+    """The groups a record joins: its CVEs, else its GHSAs, else its own ID."""
+    # Cloudsmith's rule: a multi-CVE record joins each CVE's group, none merged.
+    ids = sorted({osv_id, *aliases, *upstream} - {""})
+    for wanted in ("CVE", "GHSA"):
+        found = tuple(key for key in ids if source_prefix(key) == wanted)
+        if found:
+            return found
+    return (osv_id,)

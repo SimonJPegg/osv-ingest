@@ -51,30 +51,38 @@ def test_priority_rank(prefix: str, rank: int) -> None:
     assert priority_rank(prefix) == rank
 
 
-def test_group_keys_for_single_cve_record() -> None:
-    """A GHSA naming one CVE groups under its own ID and that CVE."""
-    keys = group_keys("GHSA-aaaa", ["CVE-2020-1"], [])
-    assert keys == ("CVE-2020-1", "GHSA-aaaa")
+def test_a_record_with_one_cve_joins_that_cves_group() -> None:
+    """The GHSA is in the CVE's group, not a group of its own ID."""
+    assert group_keys("GHSA-aaaa", ["CVE-2020-1"], []) == ("CVE-2020-1",)
 
 
-def test_group_keys_for_seven_cve_record() -> None:
-    """Every alias is a key, so the record is reachable from each CVE."""
+def test_a_multi_cve_record_joins_each_cves_group() -> None:
+    """Seven CVEs means seven groups, which are not merged into one."""
     cves = [f"CVE-2020-{n}" for n in range(7)]
-    assert group_keys("GHSA-bbbb", cves, []) == (*cves, "GHSA-bbbb")
+    assert group_keys("GHSA-bbbb", cves, []) == tuple(cves)
 
 
-def test_group_keys_for_ghsa_only_record() -> None:
-    """No aliases: the record is in a group of its own ID."""
+def test_without_a_cve_the_ghsa_is_the_group() -> None:
+    """A PYSEC record that only knows the GHSA lands in the GHSA's group."""
+    assert group_keys("PYSEC-1", ["GHSA-cccc"], []) == ("GHSA-cccc",)
+
+
+def test_a_ghsa_with_no_aliases_is_its_own_group() -> None:
+    """No CVE and no other GHSA: the record's own ID."""
     assert group_keys("GHSA-cccc", [], []) == ("GHSA-cccc",)
 
 
-def test_group_keys_include_upstream_but_not_related() -> None:
-    """Upstream joins the group (Debian's link to the CVE); related is only a link."""
-    keys = group_keys("DEBIAN-CVE-2021-1", [], ["CVE-2021-1"])
-    assert keys == ("CVE-2021-1", "DEBIAN-CVE-2021-1")
+def test_a_record_with_nothing_to_join_is_its_own_group() -> None:
+    """A MAL record with no aliases groups by its own ID."""
+    assert group_keys("MAL-2022-1", [], []) == ("MAL-2022-1",)
 
 
-def test_group_keys_are_deduplicated_sorted_and_skip_blanks() -> None:
-    """Stable output: an alias equal to the own ID, repeats and blanks add nothing."""
-    keys = group_keys("B-1", ["B-1", "A-1", "A-1", ""], ["A-1"])
-    assert keys == ("A-1", "B-1")
+def test_upstream_cves_count_but_related_ones_do_not() -> None:
+    """Debian's upstream CVE is the group. Related is only a link, so it's not here."""
+    assert group_keys("DEBIAN-CVE-2021-1", [], ["CVE-2021-1"]) == ("CVE-2021-1",)
+
+
+def test_groups_are_deduplicated_sorted_and_skip_blanks() -> None:
+    """Stable output: repeats and blanks add nothing, and order is alphabetical."""
+    keys = group_keys("GHSA-x", ["CVE-2-2", "CVE-1-1", "CVE-1-1", ""], ["CVE-2-2"])
+    assert keys == ("CVE-1-1", "CVE-2-2")

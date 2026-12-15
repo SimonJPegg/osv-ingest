@@ -312,6 +312,8 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
   - 157 records have `affected` entries for other ecosystems alongside PyPI ones. Matching filters on `package.ecosystem`.
   - Range shapes vary: `fixed`, `last_affected` only (1,490), no end at all (6,595, mostly MAL), `versions` list with no ranges (5,857), and `GIT` ranges (1,545) that can't match a PyPI version.
   - 11 PYSEC records have neither ranges nor versions, and `PYSEC-2024-258` has `introduced == fixed`.
+- Version matching skips what it can't evaluate. 53 of 53,958 PyPI range events (0.1%) and 2,870 of 1.48 million listed versions (0.2%) aren't PEP 440. A range with an unreadable event never matches, which fails open for those ranges.
+- The candidate query assumes stored package names are PEP 503 normalised (0 of 32,480 PyPI entries aren't). A non-normalised stored name would be missed, which fails open.
 - `IngestionIssue`'s primary key is a lie: `kafka_offset` isn't unique across partitions and topics. Nothing may look a row up by pk, and the admin has no detail pages.
 - Dead letters aren't re-driven: they're data-quality failures, not retries. Their original bytes live only in Kafka for 30 days.
 - A process killed mid-run leaves its `IngestRun` marked `running`.

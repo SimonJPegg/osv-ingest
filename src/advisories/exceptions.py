@@ -1,6 +1,13 @@
 # Messages live in each class (ruff TRY003). Raise as `raise XError() from exc`.
 
 
+class InvalidVersionError(Exception):
+    """A version the caller asked about isn't a valid PEP 440 version."""
+
+    def __init__(self) -> None:
+        super().__init__("version is not a valid PEP 440 version")
+
+
 class MalformedAffectedError(Exception):
     """A record's `affected` data isn't shaped the way OSV says it must be."""
 
