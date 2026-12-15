@@ -19,15 +19,17 @@ flowchart LR
     PP -->|records it can't handle| DLQ[[osv.dlq]]
     PP -->|caveats on records that went through| ISS[[osv.issues]]
     S -->|rows it can't store| DLQ
+    ISS --> CH[(ClickHouse ingest_issues)]
+    DLQ --> CH
 ```
 
-Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), the `pypi-processor` service → `osv.processed` with failures on `osv.dlq` (Task 2), the `postgres-sink` service → the `advisories` tables (Task 3), and schema checks in the processor that report caveats on `osv.issues`, plus a read-only admin (Task 4). Nothing reads `osv.dlq` or `osv.issues` yet. That's Task 4b (ClickHouse).
+Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), the `pypi-processor` service → `osv.processed` with failures on `osv.dlq` (Task 2), the `postgres-sink` service → the `advisories` tables (Task 3), and schema checks in the processor that report caveats on `osv.issues`, plus a read-only admin (Task 4). ClickHouse reads `osv.issues` and `osv.dlq` straight from Kafka into one `ingest_issues` table (Task 4b).
 
 ## Running it
 
 ```bash
 cp .env.example .env            # then put real random values in the two secrets
-docker compose up -d --wait     # web, pypi-processor, postgres-sink, postgres, kafka, schema-registry
+docker compose up -d --wait     # web, pypi-processor, postgres-sink, postgres, kafka, schema-registry, clickhouse
 docker compose run --rm web python manage.py migrate        # run once, not at container start
 docker compose run --rm web python manage.py ensure_topics  # topics + schemas; safe to repeat
 uv run --env-file .env python src/manage.py pypi_ingest --zip /tmp/pypi_all.zip
@@ -38,7 +40,7 @@ docker compose run --rm web python manage.py createsuperuser   # once, then http
 
 The processor and the sink run all the time. `ensure_topics` must have run before it starts, because producers aren't allowed to register schemas. After changing code, `docker compose up -d --build pypi-processor postgres-sink`.
 
-The admin shows runs, advisories and their ecosystem slices. It's read-only on purpose. Advisories are rebuilt from Kafka and runs are an audit trail.
+The admin shows runs, advisories and their ecosystem slices, and "Ingestion issues", the issues and dead letters from ClickHouse. It's read-only on purpose. Advisories are rebuilt from Kafka and runs are an audit trail.
 
 `pypi_ingest --zip` bootstraps an ecosystem once. A second run is refused, because republishing an old export could overwrite newer data.
 
@@ -51,9 +53,20 @@ uv run --env-file .env pytest                 # unit tests; needs postgres up
 uv run --env-file .env pytest -m integration  # needs the schema registry up
 ```
 
-Ports on the host: Postgres **5432**, Kafka **9094**, Schema Registry **8081**, web **8000**. Inside compose, services use each other's names instead (`postgres:5432`, `kafka:9092`, `schema-registry:8081`); compose overrides the `.env` values for that.
+Ports on the host: Postgres **5432**, Kafka **9094**, Schema Registry **8081**, web **8000**, ClickHouse HTTP **8123** and native **9000**. Inside compose, services use each other's names instead (`postgres:5432`, `kafka:9092`, `schema-registry:8081`); compose overrides the `.env` values for that.
 
 After changing code, rebuild with `docker compose up -d --build web`.
+
+### Looking inside ClickHouse
+
+```bash
+# a shell on the issues database (the password is in .env)
+docker compose exec clickhouse sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" -d osv'
+# then, for example:
+#   SELECT outcome, stage, reason, count() AS issues, uniq(osv_id) AS records
+#   FROM ingest_issues GROUP BY outcome, stage, reason ORDER BY outcome, reason;
+#   SELECT * FROM kafka_errors;       -- messages it couldn't decode
+```
 
 ### Looking inside Kafka
 
@@ -89,14 +102,15 @@ curl localhost:8081/config/osv.raw.pypi-value
 
 | Path | What it is |
 |---|---|
-| `src/config/` | The Django *project*: settings, root URLs, health view, and the read-only admin mixin shared by both apps |
+| `src/config/` | The Django *project*: settings, root URLs, health view, the database router, and the read-only admin mixin shared by both apps |
 | `src/advisories/` | Django app holding the data: `Advisory`, `AdvisorySource`, their admin, and `services.store_advisory()` (the upsert rule) |
 | `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor and sink loops, dead letters, issues, the OSV schema loader, commands |
 | `src/osv_pipeline/` | Plain Python, no Django, no I/O: message models, OSV parsing, `process()`, schema validation, one module per ecosystem |
 | `schemas/` | Avro contract files, one per message type and version. Never edit a released one. `schemas/osv/` holds the 25 released OSV JSON Schema versions |
 | `tests/` | pytest tests mirroring `src/`; `tests/integration/` needs the compose stack |
 | `Dockerfile` | Multi-stage build; gunicorn as a non-root user |
-| `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry` |
+| `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry`, `clickhouse` |
+| `clickhouse/init.sql` | The ClickHouse tables and views. Run once on first start, create-if-missing only |
 | `plan.md` | The ingestion plan, task by task |
 
 ## Concepts so far
@@ -154,6 +168,24 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **The same rule, one more output.** The processor writes `osv.processed`, `osv.issues` and `osv.dlq` in one flush, then commits. An issue that can't be encoded dead-letters the whole record, so nothing is half-sent.
 - **The schema reads the `id` too.** It only allows known prefixes. `DEMO-SCHEMA-1` is flagged for that as well as for its extra property.
 
+### ClickHouse (Task 4b)
+- **State in Postgres, events in ClickHouse.** Advisories and the ingest cursor have to be right, and they change in place. That's Postgres. Issues and dead letters are append-only facts you count over time. That's ClickHouse, which is built to scan and aggregate them. `IngestRun` stays in Postgres because it holds the cursor.
+- **The Kafka engine is a consumer, not storage.** A table with `ENGINE = Kafka` reads a topic. A materialized view moves each batch it reads into a normal `MergeTree` table. No service of ours reads these topics.
+- **Avro straight from the registry.** `kafka_format = 'AvroConfluent'` plus the registry URL. ClickHouse reads the schema ID in each message and fetches the schema. `timestamp-micros` becomes `DateTime64(6)` and `["null", X]` becomes `Nullable(X)`. Fields the table doesn't list, like a dead letter's original bytes, are skipped.
+- **One table, two topics.** An issue is an `accepted` record with a caveat. A dead letter is a `rejected` one. They stay two Kafka topics because the payloads differ, and join into `ingest_issues` with an `outcome` column. A dead letter's `reason` is its error type.
+- **Bad messages don't stall it.** In `stream` error mode a message ClickHouse can't decode becomes a row in `kafka_errors`, with its position, the error and the raw bytes. The consumer carries on to the next one.
+- **`''` and `NULL`.** Text columns use an empty string for "unknown", which is ClickHouse's idiom. Numbers that can be absent are `Nullable`, because 0 is a real partition and a real offset.
+- **Duplicates are allowed.** Replaying the raw topic produces the issues again, and that's correct: it noticed again. Each row keeps the Kafka topic, partition and offset it came from, so you can tell. `uniq(osv_id)` counts records, `count()` counts issues.
+- **Committed offsets.** The consumer groups `osv-clickhouse-issues` and `osv-clickhouse-dlq` live in Kafka like any other. Restarting ClickHouse resumes from them. It doesn't re-read.
+- **`init.sql` creates, never alters.** It's mounted into the image's init directory and runs once, on an empty data volume. Change a table by hand. That's the same deal as `ensure_topics`.
+
+### Django over ClickHouse (Task 4b)
+- **Two databases.** `DATABASES` has `default` (Postgres) and `clickhouse`. A database router (`config/routers.py`) sends any `ClickhouseModel` to ClickHouse and everything else to Postgres.
+- **Native protocol.** The backend talks to port 9000 through `clickhouse-driver`. Our tests and the Kafka-engine check use HTTP on 8123. Same server, two doors.
+- **Unmanaged models.** `managed = False` tells Django the table exists and isn't its to create, alter or drop. `init.sql` owns it, because it also holds the Kafka-engine tables and views, which migrations can't express.
+- **The primary key lie.** Django wants one key column and `ingest_issues` has none. A row is really `(kafka_topic, kafka_partition, kafka_offset)`, but the admin refuses composite keys outright. So `kafka_offset` is declared the key. It isn't unique, so nothing may look a row up by it, and the list has no links to detail pages.
+- **Testing it.** pytest-django creates a throwaway `test_osv` database on the real server. The test makes the real `ingest_issues` table in it from `init.sql`, then inserts rows through the ORM. A plain unit test checks the model's columns against `init.sql`, like the Pydantic and Avro drift test.
+
 ### The admin and static files (Task 4)
 - **Why the admin was unstyled.** `runserver` serves `/static/` itself. Gunicorn doesn't. The CSS was a 404.
 - **Whitenoise.** Middleware that serves `STATIC_ROOT`. `collectstatic` copies every app's static files there, and the Dockerfile runs it at build time. The dummy settings values it needs are set on that one `RUN`, not as `ENV`, so they never reach the image.
@@ -167,7 +199,9 @@ curl localhost:8081/config/osv.raw.pypi-value
 - GRADLE's rank and DTLA vs DTSA in Cloudsmith's priority table are unconfirmed: questions for the team.
 - `ensure_topics` creates missing topics but doesn't change the config of existing ones.
 - A process killed mid-run leaves its `IngestRun` as `running`.
-- Dead letters and issues live only in Kafka (30 days and 14 days) until Task 4b puts them in ClickHouse. There's no re-drive. The failures are data quality, not retries.
+- Dead letters and issues are in ClickHouse, but their original bytes live only in Kafka (30 days). There's no re-drive, because the failures are data quality, not retries.
+- Sink batch counters (created, updated, unchanged, stale) are in the log lines only. There's no `sink_batches` table.
+- `clickhouse/init.sql` only creates. Changing a table means applying the SQL by hand, and there's no migration tool for ClickHouse.
 - Data-quality findings from the PyPI measurement are in `plan.md`'s gaps. MAL records have no severity, 157 records carry other ecosystems' entries, and range shapes vary.
 - The Task 4 demo planted `DEMO-SCHEMA-1`. It has an unknown property, so it has an issue, and it went through to Postgres as a real advisory (27,281 now). Delete it from `advisories_advisory` if it bothers you. It stays on the compacted topics.
 - The Task 2 demo planted three bad messages (`DEMO-BROKEN-1`, `DEMO-MISKEYED-1`, `DEMO-GARBAGE-1`) on `osv.raw.pypi`. Compaction keeps them, so a replay dead-letters them again.
@@ -181,5 +215,5 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 2: PyPI processor → `osv.processed`, dead letters → `osv.dlq`
 - [x] Task 3: Postgres sink: 27,280 advisories, rebuildable from Kafka
 - [x] Task 4: schema validation, issues on `osv.issues`, read-only admin
-- [ ] Task 4b: ClickHouse sink for issues, dead letters and batch counters
+- [x] Task 4b: ClickHouse reads `osv.issues` and `osv.dlq` into one `ingest_issues` table
 - [ ] Tasks 5–9: identity, affected packages, sync, Celery, Debian

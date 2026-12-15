@@ -9,6 +9,8 @@ x-app: &app
     # ports. The .env values (localhost, 9094, ...) are only right for host tools.
     POSTGRES_HOST: postgres
     POSTGRES_PORT: "5432"
+    CLICKHOUSE_HOST: clickhouse
+    CLICKHOUSE_NATIVE_PORT: "9000"
     KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     SCHEMA_REGISTRY_URL: http://schema-registry:8081
 
@@ -65,6 +67,35 @@ services:
     healthcheck:
       # "started" is not "ready"; pg_isready tells us when it accepts connections.
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.11.20.21
+    environment:
+      # Fail at `compose up` if the password is missing, like the other required values.
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-osv}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      # Runs once, on the first start of an empty data volume.
+      - ./clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # ClickHouse opens a file per part and per connection; the default limit is low.
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -126,3 +157,4 @@ services:
 volumes:
   postgres_data:
   kafka_data:
+  clickhouse_data:

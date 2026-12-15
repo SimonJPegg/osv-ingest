@@ -22,7 +22,7 @@ Ingest OSV advisories through Kafka, with one ingest job per ecosystem: PyPI now
   - Each ecosystem's view of an advisory gets an `AdvisorySource` row (advisory, ecosystem, `modified`, `processor_version`). An ecosystem's affected rows are replaced only when its incoming `(modified, processor_version)` is newer.
   - Advisory-level fields come from the newest `modified` seen across ecosystems.
   - Withdrawn records are kept. A message the sink can't decode or write is dead-lettered.
-- **Metrics.** `IngestRun` per fetch run (fetched, published and out-of-scope counts, cursor), a `sink_batches` row in ClickHouse per sink batch (stage, created, updated, unchanged, stale and dead-lettered counts), and an `ingest_issues` row in ClickHouse per finding: either a caveat on a record that went through (`accepted`) or a dead letter (`rejected`). Issue reasons: `schema_invalid`, `unknown_schema_version`, `unknown_prefix`, `no_purl`, `invalid_purl`, `fetch_error`, `feed_line_malformed`; a dead letter's reason is its error type. Structured loguru lines cover everything until Task 4b. Runs and advisories are visible in the Django admin; issues and batches are queried in ClickHouse.
+- **Metrics.** `IngestRun` per fetch run (fetched, published and out-of-scope counts, cursor), an `ingest_issues` row in ClickHouse per issue: either a caveat on a record that went through (`accepted`) or a dead letter (`rejected`). Issue reasons: `schema_invalid`, `unknown_schema_version`, `unknown_prefix`, `no_purl`, `invalid_purl`, `fetch_error`, `feed_line_malformed`; a dead letter's reason is its error type. Sink batch counters (created, updated, unchanged, stale) stay in the log lines. Runs and advisories are visible in the Django admin, and issues are queried in ClickHouse.
 - **Republish guard.** `--zip` only bootstraps an ecosystem with no baseline. A downloaded bulk load counts as a rebuild. Bulk and sync for one ecosystem never overlap, enforced by a Postgres advisory lock.
 - **Dead-letter queue (added in Task 2).** One `osv.dlq` topic for every stage. A dead letter carries the stage, error type, message and cause, source topic/partition/offset, the original key and value bytes verbatim, OSV ID and ecosystem when known, and the time. A message's offset is committed only once it is confirmed on its output topic or on `osv.dlq`. Per-record failures (undecodable bytes, bad JSON, id/key mismatch, unencodable output) are dead-lettered; infrastructure failures (unconfirmed flush, broker errors, registry outages) are not, and crash the stage to be retried. Data-quality caveats on records that did go through stay on `osv.issues`.
 - **Delivery.** At-least-once with idempotent consumers. Offsets are committed only after the producer flushes or the database commits. No Kafka transactions.
@@ -63,8 +63,8 @@ flowchart LR
         ADV[(advisories tables)]
     end
 
-    subgraph ch["ClickHouse (Task 4b)"]
-        CHD[(ingest_issues, sink_batches)]
+    subgraph ch["ClickHouse"]
+        CHD[(ingest_issues)]
     end
 
     OSV --> ING
@@ -81,10 +81,9 @@ flowchart LR
     S --> ADV
     S --> DLQ
 
-    ISS --> CHS[ClickHouse sink]
+    ISS --> CHS[Kafka engine]
     DLQ --> CHS
     CHS --> CHD
-    S -.counters.-> CHD
     PROC -.later.-> CHD
 ```
 
@@ -93,10 +92,10 @@ Ecosystems: PyPI is built (`pypi_ingest`, PyPI processor, `osv.raw.pypi`). Debia
 Notes on the diagram:
 
 - `<-->` on `IngestRun`: the ingest job reads the last cursor and writes the new one.
-- The ClickHouse sink reads both `osv.issues` and `osv.dlq` into one `ingest_issues` table, with an `outcome` column (`accepted` or `rejected`). The topics stay separate because their payloads differ: a dead letter carries the original bytes and source position, an issue is a small note. Nobody re-drives dead letters; they are data-quality failures.
-- Until Task 4b, issues and dead letters are read from Kafka with the console consumer, and batch counters are in the log lines.
+- ClickHouse's Kafka engine reads both `osv.issues` and `osv.dlq` into one `ingest_issues` table, with an `outcome` column (`accepted` or `rejected`). The topics stay separate because their payloads differ: a dead letter carries the original bytes and source position, an issue is a small note. Nobody re-drives dead letters; they are data-quality failures.
+- ClickHouse's Kafka engine is the consumer, so no service of ours reads those topics. The sink's batch counters are in the log lines only.
 - Every topic's value schema is registered in the Schema Registry by `ensure_topics`. Producers never register schemas.
-- Built so far: ingest, processor and sink for PyPI (Tasks 1 to 3). `osv.issues`, the ClickHouse sink, Celery beat and Debian are not built yet.
+- Built so far: ingest, processor, sink, schema validation, `osv.issues` and the ClickHouse tables, all for PyPI (Tasks 1 to 4b). Celery beat and Debian are not built yet.
 
 | Unit | Holds | Rule |
 |---|---|---|
@@ -160,21 +159,24 @@ Every task ends with ruff, pyrefly and pytest passing, README (concepts covered)
     - Baseline from the measurement pass: all 27,280 PyPI records are valid under their declared version, so a real run produces no issues. The planted records in the demo are the only source.
   - Admin for `IngestRun`, `Advisory` and `AdvisorySource`, with filters by status, ecosystem and source.
   - Add whitenoise and `STATIC_ROOT`. `collectstatic` runs in the Dockerfile with build-only dummy env values, because settings refuses to start without them. The user creates a superuser.
-  - There is no Postgres table for issues, dead letters or batch counters. They go to ClickHouse in Task 4b.
+  - There is no Postgres table for issues or dead letters. They go to ClickHouse in Task 4b.
 - **Tests:** a record with an extra property, and one whose `modified` ends `+00:00` instead of `Z`, each give a `schema_invalid` issue and still reach `osv.processed` (a `modified` the processor can't read at all is a dead letter, not an issue); a dead-lettered record gets no issue; an unconfirmed issue blocks the commit; an issue that can't be encoded dead-letters its record; each vendored schema validates a fixture for its version; a missing `schema_version` uses 1.0.0; an unknown version gives `unknown_schema_version`; the issue message round-trips through `ingest_issue/v1`.
 - **Demo:** browse advisories and runs in the admin. Plant a record that breaks the schema (an unknown property) and read its issue with the console consumer on `osv.issues`.
 - **As built:** `ProcessorCodecs` gained `check_schema` and `write_issue`, and `BatchOutcome` gained `issues`. `ingestion/issues.py` mirrors `dlq.py`. The processor's `osv.processed` output didn't change, so no version bump. The demo record `DEMO-SCHEMA-1` also reached Postgres.
 
-### Task 4b: ClickHouse sink for issues, dead letters and batch counters
-- **Objective:** one place to ask "what went wrong, where and how often", across issues, dead letters and sink batches.
+### Task 4b: ClickHouse for issues and dead letters (done)
+- **Objective:** one place to ask "what went wrong, where and how often", across issues and dead letters.
 - **Guidance:**
-  - Add a pinned `clickhouse` service to compose.
-  - `ingest_issues` table: time, `outcome` (`accepted` for an issue, `rejected` for a dead letter), stage, reason (the issue's reason, or the dead letter's error type), detail, OSV ID, ecosystem, nullable run ID, and the source topic, partition and offset where known. Dead letters keep their source position and not the original bytes: the bytes stay in Kafka for 30 days.
-  - `sink_batches` table: time, stage and the `SinkOutcome` counters.
-  - Decide how data gets in: ClickHouse's Kafka engine reading Avro through the registry (to verify first), or a small Python consumer using the same loop as the other stages. Also decide how batch counters reach it: a `osv.sink_batches` topic read like the others, or a direct insert.
-  - Decide how replays behave: `ReplacingMergeTree` on the source position, or accept duplicates in metrics.
-- **Tests:** an issue and a dead letter both land in `ingest_issues` with the right `outcome` and reason; a replay doesn't change the counts (or the chosen behaviour holds); batch counters add up.
-- **Demo:** count findings by `outcome`, stage and reason. The three `DEMO-*` dead letters from Task 2 appear as `rejected`. The planted schema-breaking record appears as `accepted` with `schema_invalid`.
+  - A pinned `clickhouse` compose service, with `clickhouse/init.sql` mounted into its init directory. Every statement is `CREATE ... IF NOT EXISTS`, so it also runs by hand. It creates, never alters.
+  - The Kafka engine reads `osv.issues` and `osv.dlq` as Avro through the registry (verified first). Materialized views write both into one `ingest_issues` table: time, `outcome` (`accepted` for an issue, `rejected` for a dead letter), stage, reason (the issue's reason, or the dead letter's error type), detail, OSV ID, ecosystem, nullable run ID, the dead letter's source topic, partition and offset, and the Kafka position each row was read from. Dead letters keep their source position and not the original bytes: those stay in Kafka for 30 days.
+  - Stream error mode: a message ClickHouse can't decode goes to a `kafka_errors` table with its position, the error and the raw bytes. The consumer carries on.
+  - No `sink_batches` table. "How many dead letters, by stage and error" is a `count()` over the `rejected` rows, which was the metric you wanted. Batch counters stay in the log lines.
+  - Replays aren't deduplicated: plain `MergeTree`. Issues are events, so replaying the raw topic legitimately produces them again. The Kafka position on each row lets duplicates be told apart, and `uniq(osv_id)` counts records.
+  - **Admin over ClickHouse (added after a spike).** `django-clickhouse-backend` 2.0 gives Django a second database, `clickhouse`, over the native protocol (port 9000). A router sends `ClickhouseModel` subclasses there. `IngestionIssue` is an unmanaged model (`managed = False`) over `ingest_issues`, so `init.sql` stays the owner of the table. A read-only `ModelAdmin` gives filters on outcome, stage, reason and ecosystem, and search on OSV ID prefix. Django's admin rejects composite primary keys, so `kafka_offset` is declared the key and detail pages are switched off (`list_display_links = None`).
+- **Tests:** a live test runs the real `init.sql` in a throwaway database against throwaway topics. An issue and a dead letter land with the right `outcome`, reason and positions; a dead letter's missing fields become empty text and `NULL`; original bytes aren't stored; a message that isn't Avro lands in `kafka_errors` and the good message behind it still arrives.
+- **Demo:** count issues by `outcome`, stage and reason. The three `DEMO-*` dead letters from Task 2 appear as `rejected`, and the planted schema-breaking record as `accepted` with `schema_invalid`. Restart ClickHouse and the count doesn't change, because the consumer group resumes from its committed offsets.
+- **Admin tests:** a unit test checks the model's columns and nullability against `init.sql`, with no ClickHouse needed. Integration tests use pytest-django's throwaway `test_osv` database, create the real `ingest_issues` DDL in it, and check list, filter, search, no add, no change links, and a flat query count.
+- **As built:** image `clickhouse/clickhouse-server:26.11.20.21`, user `osv`, password from `.env`, HTTP on host port 8123. Consumer groups `osv-clickhouse-issues` and `osv-clickhouse-dlq`.
 
 ### Task 5: Identity, as schema v2
 - **Objective:** answer "which records describe CVE-X, and how authoritative is each?" while evolving the schema safely.
@@ -242,6 +244,7 @@ Every task ends with ruff, pyrefly and pytest passing, README (concepts covered)
   - 157 records have `affected` entries for other ecosystems alongside PyPI ones. Matching must filter on `package.ecosystem`.
   - Range shapes vary: `fixed`, `last_affected` only (1,490), no end at all (6,595, mostly MAL), `versions` list with no ranges (5,857), and `GIT` ranges (1,545) that can't match a PyPI version.
   - 11 PYSEC records have neither ranges nor versions, and `PYSEC-2024-258` has `introduced == fixed`.
+- `IngestionIssue`'s primary key is a lie: `kafka_offset` isn't unique across partitions and topics. Nothing may look a row up by pk, and the admin has no detail pages.
 - Dead letters aren't re-driven: they're data-quality failures, not retries. Until Task 4b they live only in Kafka (30 days). After it, their original bytes still live only in Kafka.
 - Affected entries for ecosystems without a job (Maven, NuGet and others) are counted but not stored until that job exists.
 - A process killed mid-run leaves its `IngestRun` marked `running`.

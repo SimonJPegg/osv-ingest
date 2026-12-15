@@ -19,6 +19,7 @@ COPY src/ /app/src/
 # exist only for this one command: they are not ENV, so they never reach the image.
 RUN DJANGO_SECRET_KEY=build-only POSTGRES_DB=build POSTGRES_USER=build \
     POSTGRES_PASSWORD=build KAFKA_BOOTSTRAP_SERVERS=build SCHEMA_REGISTRY_URL=build \
+    CLICKHOUSE_USER=build CLICKHOUSE_PASSWORD=build \
     python manage.py collectstatic --noinput
 # The Avro contract; settings.AVRO_SCHEMAS_DIR points here.
 COPY schemas/ /app/schemas/

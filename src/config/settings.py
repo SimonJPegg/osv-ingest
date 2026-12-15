@@ -37,6 +37,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "clickhouse_backend",
     "advisories",
     "ingestion",
 ]
@@ -94,8 +95,21 @@ DATABASES = {
         "PASSWORD": os.environ["POSTGRES_PASSWORD"],
         "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
         "PORT": os.environ.get("POSTGRES_PORT", "5432"),
-    }
+    },
+    # Issues and dead letters. The tables come from clickhouse/init.sql, not
+    # migrations, so the models over them are unmanaged.
+    "clickhouse": {
+        "ENGINE": "clickhouse_backend.backend",
+        "NAME": "osv",
+        "USER": os.environ["CLICKHOUSE_USER"],
+        "PASSWORD": os.environ["CLICKHOUSE_PASSWORD"],
+        "HOST": os.environ.get("CLICKHOUSE_HOST", "localhost"),
+        "PORT": os.environ.get("CLICKHOUSE_NATIVE_PORT", "9000"),
+    },
 }
+# Sends ClickhouseModel subclasses to the "clickhouse" database, everything else to
+# Postgres.
+DATABASE_ROUTERS = ["config.routers.ClickHouseRouter"]
 
 
 # Password validation

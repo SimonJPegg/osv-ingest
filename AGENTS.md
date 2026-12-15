@@ -15,7 +15,8 @@ Ingest OSV feeds through Kafka. By the end of the week: hit an endpoint and have
 ## Layout
 
 ```
-src/config/           # Django project; settings read env, fail loudly; admin_mixins (ReadOnlyAdminMixin)
+src/config/           # Django project; settings read env, fail loudly; admin_mixins (ReadOnlyAdminMixin),
+                      #   routers (ClickHouseRouter: ClickhouseModel -> the "clickhouse" database)
 src/advisories/       # Django app: Advisory, AdvisorySource, admin; services.store_advisory (upsert rule)
 src/ingestion/        # Django app: IngestRun, sources, publish, runs, provisioning, avro, kafka,
                       #   loop (consume-until-stopped), processor, sink, dlq (dead_letter, to_dlq),
@@ -26,6 +27,7 @@ src/osv_pipeline/     # pure Python, no Django/I/O: messages (RawRecord, Process
                       #   process(), ecosystems/<eco>.py (ProcessorSpec + version)
 schemas/<type>/vN.avsc  # Avro contract; copied to /app/schemas; settings.AVRO_SCHEMAS_DIR
 schemas/osv/<version>/schema.json  # all 25 released OSV JSON Schemas, 1.0.0 to 1.9.3; never edited
+clickhouse/init.sql   # ClickHouse DDL (Kafka engine + views + ingest_issues); create-if-missing only
 tests/                # mirrors src/; tests/ is a package (pythonpath ".") so helpers import
 tests/ingestion/codecs.py # real-Avro dead-letter codec + osv_fixture(); shared by stage tests
 tests/ingestion/fakes.py  # FakeProducer, FakeConsumer (serves from committed offsets, so
@@ -101,13 +103,34 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 
 ## Decisions (Task 4)
 
-- Dead letters are data-quality failures nobody re-drives, so there is no `DeadLetter` table, no `dlq-sink` and no re-drive. Issues, dead letters and batch counters go to ClickHouse in Task 4b, as one `ingest_issues` table (`outcome` accepted/rejected) and a `sink_batches` table. Two Kafka topics stay, because the payloads differ (dead letters carry original bytes). `IngestRun` stays in Postgres: it is state, and holds the cursor.
+- Dead letters are data-quality failures nobody re-drives, so there is no `DeadLetter` table, no `dlq-sink` and no re-drive. Issues and dead letters go to ClickHouse (Task 4b) as one `ingest_issues` table (`outcome` accepted/rejected). Two Kafka topics stay, because the payloads differ (dead letters carry original bytes). `IngestRun` stays in Postgres: it is state, and holds the cursor.
 - Measured before building: all 27,280 PyPI records are schema-valid under their declared version. Other findings (MAL has no severity, 157 records carry other ecosystems, four range shapes, 11 PYSEC with nothing to match) are in `plan.md` gaps, for Task 6 and matching.
 - One `schema_invalid` issue per record (first error path and message, "(and N more)", capped at 300 chars). Version choice: declared, else closest older, else oldest; absent means 1.0.0 (OSV spec); garbage means newest.
 - Issue key is the OSV ID. `ingest_issue/v1` is registered on `osv.issues-value` by `ensure_topics` (schema id 9 here). `ProcessorCodecs` fields are `check_schema` and `write_issue`. No processor version bump, because `osv.processed` output didn't change.
 - Admin is read-only (`config/admin_mixins.py`): advisories rebuild from Kafka, and runs carry the cursor. whitenoise 6.12 with default (non-manifest) storage; `collectstatic` runs in the Dockerfile with dummy env on that one `RUN`.
 - `jsonschema` 4.26 runs at about 1,700 records/s, so a full PyPI replay takes about 16 s of validation on top of the processor's 5.
 - `settings.AVRO_SCHEMAS_DIR` now also locates `schemas/osv/`. The name is a small lie (Boy Scout candidate).
+
+## Decisions (Task 4b)
+
+- ClickHouse reads Kafka itself (Kafka engine, `AvroConfluent`, registry URL), so no Python consumer and nothing in Django touches ClickHouse. Verified with a spike before building. Image `clickhouse/clickhouse-server:26.11.20.21`, user and password from `.env` (`CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, required by compose), HTTP on 8123.
+- No `sink_batches` table: DLQ metrics are `count()` over `rejected` rows, and batch counters stay in the logs. Dropped on purpose, so don't re-add it without a reason.
+- Plain `MergeTree`, duplicates allowed. Each row keeps the Kafka topic, partition and offset it was read from. `count()` is issues, `uniq(osv_id)` is records.
+- `kafka_handle_error_mode = 'stream'`: undecodable messages become `kafka_errors` rows (position, error, raw bytes) and the consumer carries on.
+- Dead-letter original bytes are not stored. Text columns use `''` for unknown, absent numbers are `Nullable`.
+- Consumer groups `osv-clickhouse-issues` and `osv-clickhouse-dlq`. `init.sql` runs once on an empty data volume and never alters. Change a table by hand.
+- Admin over ClickHouse: `django-clickhouse-backend` 2.0 (pulls `clickhouse-driver` 0.2.11), second database `clickhouse` on the native port (env `CLICKHOUSE_HOST`, `CLICKHOUSE_NATIVE_PORT`, default 9000, published by compose). `IngestionIssue` in `ingestion/models.py` (admin label "Ingestion issues"; not the Kafka message `IngestIssue`) is unmanaged over `ingest_issues`. Django's admin rejects `CompositePrimaryKey`, so `kafka_offset` is the declared pk (not unique) and `list_display_links = None`. Read-only through `ReadOnlyAdminMixin`.
+- The live test (`tests/integration/test_clickhouse.py`) runs the real `init.sql` in a throwaway database on throwaway topics, by substituting topic and group names. It asserts no `'osv.` string survives, so it can never read the real topics.
+
+## Gotchas (Task 4b)
+
+- The Kafka engine flushes about every 7 seconds, so tests poll for rows instead of sleeping once.
+- Drop the throwaway database with `SYNC` so its consumers stop before the topics are deleted.
+- ClickHouse's HTTP interface takes one statement per request, so the test splits `init.sql` on `;` after stripping `--` comment lines. Don't put a `;` inside a comment or string in that file.
+- The Dockerfile's `collectstatic` dummy env must include every required setting. Adding `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` to settings broke the build until they were added there. A failed `compose up --build` leaves the old container running, so check the build output, not just the later commands.
+- Pytest-django makes `test_osv` on the real ClickHouse only for tests that ask for it (`django_db(databases=["default", "clickhouse"])`), so those are integration tests and the unit suite doesn't need ClickHouse.
+- A model with a fake primary key (`kafka_offset`) must never be fetched by pk.
+- `docker compose up` refuses to start without `CLICKHOUSE_PASSWORD`. An older `.env` needs the three `CLICKHOUSE_*` lines from `.env.example`.
 
 ## Gotchas (Task 4)
 
@@ -122,8 +145,8 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 
 ## Status
 
-Done: Tasks 1-4. 27,281 advisories in Postgres (one is the `DEMO-SCHEMA-1` plant), rebuildable by truncating and rewinding `osv-postgres-sink`. 188 unit + 6 integration tests green.
+Done: Tasks 1-4b. 27,281 advisories in Postgres (one is the `DEMO-SCHEMA-1` plant), rebuildable by truncating and rewinding `osv-postgres-sink`. 191 unit + 19 integration tests green. `ingest_issues` holds 4 rows (the Task 2 and Task 4 plants).
 
-Next: Task 4b: ClickHouse sink for issues, dead letters and batch counters (compose service, `ingest_issues`, `sink_batches`). Decide: Kafka engine reading Avro through the registry (verify first) or a Python consumer; how batch counters arrive; replay behaviour (`ReplacingMergeTree` or accept duplicates).
+Next: Task 5 (identity, processed schema v2). Offered and unanswered: a ClickHouse history sink on `osv.processed` (the fix for "no per-record history"), and a one-shot `init` compose service for `migrate`, `ensure_topics`.
 
-Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; `django-celery-beat` unused (decide in Task 8); issues and dead letters only in Kafka until Task 4b, no re-drive; tombstones not special-cased; processor and sink have no healthchecks; fresh stack needs `migrate` + `ensure_topics` before the services (no init service yet); a new OSV schema release needs a vendored directory by hand.
+Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; `django-celery-beat` unused (decide in Task 8); dead-letter bytes only in Kafka, no re-drive, no batch-counter table, no ClickHouse migration tool; tombstones not special-cased; processor and sink have no healthchecks; fresh stack needs `migrate` + `ensure_topics` before the services (no init service yet); a new OSV schema release needs a vendored directory by hand.

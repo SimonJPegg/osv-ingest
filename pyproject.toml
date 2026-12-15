@@ -13,6 +13,7 @@ dependencies = [
     "confluent-kafka[avro,schemaregistry]>=2.16.2,<3",
     "django>=6.0.11,<6.1",
     "django-celery-beat>=2.9.0,<3",
+    "django-clickhouse-backend>=2.0,<2.1",
     "djangorestframework>=3.18.3,<3.19",
     "gunicorn>=27.0.1,<28",
     "jsonschema>=4.26.0,<5",
@@ -82,7 +83,11 @@ DJANGO_SETTINGS_MODULE = "config.settings"
 pythonpath = ["src", "."]
 testpaths = ["tests"]
 # whitenoise warns when STATIC_ROOT doesn't exist; on the host nobody runs collectstatic.
-filterwarnings = ["ignore:No directory at:UserWarning"]
+filterwarnings = [
+    "ignore:No directory at:UserWarning",
+    # django-clickhouse-backend 2.0 still calls create_test_db(serialize=...).
+    "ignore:DatabaseCreation.create_test_db:django.utils.deprecation.RemovedInDjango2028Warning",
+]
 # Integration tests need the compose stack; run them with `pytest -m integration`.
 addopts = ["--cov=src", "--cov-report=term-missing", "--strict-markers", "-m", "not integration"]
 markers = ["integration: needs live Kafka/Schema Registry from docker compose"]
