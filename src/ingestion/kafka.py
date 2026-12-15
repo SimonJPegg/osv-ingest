@@ -96,7 +96,7 @@ def processed_topic() -> str:
 
 
 def issues_topic() -> str:
-    """Where stages note records that went through with a caveat (Tasks 5-6)."""
+    """Where stages note records that went through with a caveat."""
     return "osv.issues"
 
 
@@ -127,6 +127,7 @@ def topic_specs() -> tuple[TopicSpec, ...]:
         TopicSpec(
             name=issues_topic(),
             config={"cleanup.policy": "delete", "retention.ms": fourteen_days_ms},
+            value_schema="ingest_issue/v1",
         ),
         TopicSpec(
             name=dlq_topic(),

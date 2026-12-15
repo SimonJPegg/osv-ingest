@@ -14,3 +14,10 @@ class RecordIdMismatchError(Exception):
 
     def __init__(self) -> None:
         super().__init__("payload id does not match the message key")
+
+
+class NoOsvSchemasError(Exception):
+    """Schema validation was asked to run with no OSV schemas to validate against."""
+
+    def __init__(self) -> None:
+        super().__init__("no OSV schemas were provided")

@@ -11,26 +11,32 @@ from ingestion.exceptions import (
     MessageSerialisationError,
     PublishIncompleteError,
 )
+from ingestion.issues import new_issue, to_issues_topic
 from ingestion.kafka import (
     ConsumerLike,
     ProducerLike,
     dlq_topic,
+    issues_topic,
     processed_topic,
     raise_on_error,
 )
 from ingestion.publish import Outbound, send_and_flush
 from osv_pipeline.exceptions import RecordIdMismatchError, RecordParseError
-from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
+from osv_pipeline.messages import DeadLetter, IngestIssue, ProcessedAdvisory, RawRecord
 from osv_pipeline.process import ProcessorSpec, process, processed_key
+from osv_pipeline.schema_validation import SchemaFinding
 
 
 class ProcessorCodecs(BaseModel):
-    """How the processor reads raw messages and encodes its two kinds of output."""
+    """How the processor reads raw messages, checks them, and encodes its outputs."""
 
     model_config = ConfigDict(frozen=True)
 
     read_raw: Callable[[bytes | None], RawRecord]
+    # Findings never reject a record; they become issues beside it.
+    check_schema: Callable[[str], tuple[SchemaFinding, ...]]
     write_processed: Callable[[ProcessedAdvisory], bytes]
+    write_issue: Callable[[IngestIssue], bytes]
     write_dead_letter: Callable[[DeadLetter], bytes]
 
 
@@ -41,6 +47,7 @@ class BatchOutcome(BaseModel):
 
     consumed: int
     processed: int
+    issues: int
     dead_lettered: int
 
 
@@ -49,16 +56,30 @@ def processor_stage(spec: ProcessorSpec) -> str:
     return f"{spec.ecosystem.lower()}-processor"
 
 
+def _issues(
+    raw: RawRecord, codecs: ProcessorCodecs, spec: ProcessorSpec
+) -> tuple[Outbound, ...]:
+    """One osv.issues message per schema finding on a record that went through."""
+    stage = processor_stage(spec)
+    return tuple(
+        to_issues_topic(new_issue(finding, raw, stage=stage), codecs.write_issue)
+        for finding in codecs.check_schema(raw.payload)
+    )
+
+
 def _processed(
     message: Message, codecs: ProcessorCodecs, spec: ProcessorSpec
-) -> Outbound:
-    """Process and encode one raw message for osv.processed; raises if it can't."""
-    advisory = process(codecs.read_raw(message.value()), spec)
-    return Outbound(
+) -> tuple[Outbound, ...]:
+    """Process one raw message into its advisory plus any issues; raises if it can't."""
+    raw = codecs.read_raw(message.value())
+    advisory = process(raw, spec)
+    advisory_out = Outbound(
         topic=processed_topic(),
         key=processed_key(advisory),
         value=codecs.write_processed(advisory),
     )
+    # After process(): issues only describe records that went through.
+    return (advisory_out, *_issues(raw, codecs, spec))
 
 
 def _dead_lettered(
@@ -73,8 +94,8 @@ def _dead_lettered(
 
 def route(
     message: Message, *, codecs: ProcessorCodecs, spec: ProcessorSpec
-) -> Outbound:
-    """Send each raw message somewhere: osv.processed if possible, else osv.dlq."""
+) -> tuple[Outbound, ...]:
+    """Send a raw message to osv.processed and osv.issues if possible, else osv.dlq."""
     # Every failure this record alone causes is dead-lettered, so one bad record
     # can't block its partition. Infrastructure failures still propagate.
     try:
@@ -85,7 +106,7 @@ def route(
         RecordIdMismatchError,
         MessageSerialisationError,
     ) as exc:
-        return _dead_lettered(message, exc, codecs, spec)
+        return (_dead_lettered(message, exc, codecs, spec),)
 
 
 def process_batch(
@@ -98,7 +119,7 @@ def process_batch(
 ) -> BatchOutcome:
     """Route, publish, flush, then commit. A crash before the commit replays it."""
     raise_on_error(messages)
-    outbound = [route(m, codecs=codecs, spec=spec) for m in messages]
+    outbound = [out for m in messages for out in route(m, codecs=codecs, spec=spec)]
     report = send_and_flush(outbound, producer=producer)
     # Commit only when every message is confirmed on osv.processed or osv.dlq.
     if not report.complete:
@@ -110,6 +131,7 @@ def process_batch(
     outcome = BatchOutcome(
         consumed=len(messages),
         processed=topics[processed_topic()],
+        issues=topics[issues_topic()],
         dead_lettered=topics[dlq_topic()],
     )
     logger.info("{} batch: {}", spec.ecosystem, outcome)

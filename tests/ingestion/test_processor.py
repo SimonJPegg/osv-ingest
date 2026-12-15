@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
@@ -10,13 +11,15 @@ from ingestion.exceptions import (
     MessageSerialisationError,
     PublishIncompleteError,
 )
+from ingestion.osv_schemas import load_validators
 from ingestion.processor import (
     BatchOutcome,
     ProcessorCodecs,
     process_batch,
 )
 from osv_pipeline.ecosystems.pypi import pypi_spec
-from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
+from osv_pipeline.messages import DeadLetter, IngestIssue, ProcessedAdvisory, RawRecord
+from osv_pipeline.schema_validation import SchemaFinding, validate_schema
 from tests.ingestion.codecs import osv_fixture, read_dead_letter, write_dead_letter
 from tests.ingestion.fakes import FakeConsumer, FakeProducer, Produced, partition
 
@@ -36,11 +39,33 @@ def write_processed(advisory: ProcessedAdvisory) -> bytes:
     return f"processed:{advisory.osv_id}".encode()
 
 
-def codecs() -> ProcessorCodecs:
+def write_issue(issue: IngestIssue) -> bytes:
+    """Test codec: issues are JSON, so tests can read every field back."""
+    return issue.model_dump_json().encode()
+
+
+def no_findings(payload: str) -> tuple[SchemaFinding, ...]:
+    """Validation that never objects, so most tests ignore the schema entirely."""
+    return ()
+
+
+def real_validation() -> Callable[[str], tuple[SchemaFinding, ...]]:
+    """The real OSV schemas, loaded once for the test that asks for them."""
+    validators = load_validators()
+    return lambda payload: validate_schema(payload, validators)
+
+
+def codecs(
+    *,
+    check_schema: Callable[[str], tuple[SchemaFinding, ...]] = no_findings,
+    issue_writer: Callable[[IngestIssue], bytes] = write_issue,
+) -> ProcessorCodecs:
     """The JSON test codecs in place of the registry-backed Avro ones."""
     return ProcessorCodecs(
         read_raw=read_raw,
+        check_schema=check_schema,
         write_processed=write_processed,
+        write_issue=issue_writer,
         write_dead_letter=write_dead_letter,
     )
 
@@ -50,13 +75,21 @@ def django_payload() -> str:
     return osv_fixture("GHSA-2m34-jcjv-45xf")
 
 
-def raw_message(osv_id: str, payload: str, *, partition: int, offset: int) -> Message:
+def raw_message(
+    osv_id: str,
+    payload: str,
+    *,
+    partition: int,
+    offset: int,
+    ingest_run_id: int | None = None,
+) -> Message:
     """A message as the PyPI ingest job would have published it."""
     record = RawRecord(
         osv_id=osv_id,
         ecosystem="PyPI",
         fetched_at=datetime(2026, 12, 14, tzinfo=UTC),
         source="test",
+        ingest_run_id=ingest_run_id,
         payload=payload,
     )
     return Message(
@@ -83,26 +116,56 @@ def good_log() -> list[Message]:
 
 
 def run_batch(
-    messages: list[Message], consumer: FakeConsumer, producer: FakeProducer
+    messages: list[Message],
+    consumer: FakeConsumer,
+    producer: FakeProducer,
+    stage_codecs: ProcessorCodecs | None = None,
 ) -> BatchOutcome:
     """Process one batch with the test codecs and the real PyPI spec."""
     return process_batch(
         messages,
         consumer=consumer,
         producer=producer,
-        codecs=codecs(),
+        codecs=stage_codecs or codecs(),
         spec=pypi_spec(),
     )
 
 
-def drain(consumer: FakeConsumer, producer: FakeProducer) -> BatchOutcome:
+def drain(
+    consumer: FakeConsumer,
+    producer: FakeProducer,
+    stage_codecs: ProcessorCodecs | None = None,
+) -> BatchOutcome:
     """Consume everything unread as one batch and process it."""
-    return run_batch(consumer.consume(num_messages=100), consumer, producer)
+    messages = consumer.consume(num_messages=100)
+    return run_batch(messages, consumer, producer, stage_codecs)
 
 
 def letters(producer: FakeProducer) -> list[DeadLetter]:
     """Decode every dead letter the producer sent."""
     return [read_dead_letter(m.value or b"") for m in producer.sent_to("osv.dlq")]
+
+
+def issues(producer: FakeProducer) -> list[IngestIssue]:
+    """Decode every issue the producer sent."""
+    return [
+        IngestIssue.model_validate_json(m.value or b"")
+        for m in producer.sent_to("osv.issues")
+    ]
+
+
+def django_with(**fields: object) -> str:
+    """The real Django advisory, with some fields added or overridden."""
+    return json.dumps(json.loads(django_payload()) | fields)
+
+
+def checked(payload: str, *, run_id: int | None = None) -> list[Message]:
+    """One Django-keyed raw message, as the ingest job would publish it."""
+    return [
+        raw_message(
+            "GHSA-2m34-jcjv-45xf", payload, partition=0, offset=0, ingest_run_id=run_id
+        )
+    ]
 
 
 def test_good_records_reach_osv_processed_keyed_by_ecosystem() -> None:
@@ -119,7 +182,7 @@ def test_good_records_reach_osv_processed_keyed_by_ecosystem() -> None:
         )
         for osv_id in ("GHSA-2m34-jcjv-45xf", "X-1", "X-2")
     ]
-    assert outcome == BatchOutcome(consumed=3, processed=3, dead_lettered=0)
+    assert outcome == BatchOutcome(consumed=3, processed=3, issues=0, dead_lettered=0)
 
 
 def test_offsets_are_committed_after_the_flush() -> None:
@@ -195,7 +258,7 @@ def test_an_unparseable_record_is_dead_lettered_with_its_cause() -> None:
     )
     assert (letter.original_key, letter.original_value) == (bad.key(), bad.value())
     assert (letter.osv_id, letter.ecosystem) == ("BROKEN-1", "PyPI")
-    assert outcome == BatchOutcome(consumed=1, processed=0, dead_lettered=1)
+    assert outcome == BatchOutcome(consumed=1, processed=0, issues=0, dead_lettered=1)
 
 
 def test_dead_letters_are_keyed_by_osv_id() -> None:
@@ -259,7 +322,7 @@ def test_a_mixed_batch_is_routed_and_committed_as_one() -> None:
 
     outcome = drain(consumer, producer)
 
-    assert outcome == BatchOutcome(consumed=4, processed=3, dead_lettered=1)
+    assert outcome == BatchOutcome(consumed=4, processed=3, issues=0, dead_lettered=1)
     assert consumer.committed[partition("osv.raw.pypi", 0)] == 3
 
 
@@ -296,3 +359,116 @@ def test_only_the_offsets_consumed_so_far_are_committed() -> None:
     run_batch(consumer.consume(num_messages=1), consumer, FakeProducer())
 
     assert consumer.committed == {partition("osv.raw.pypi", 0): 1}
+
+
+def test_a_schema_violation_is_an_issue_and_the_record_still_goes_through() -> None:
+    """Findings are caveats: the advisory is stored, and the issue says why to look."""
+    producer, consumer = (
+        FakeProducer(),
+        FakeConsumer(checked(django_with(bogus=1), run_id=7)),
+    )
+
+    outcome = drain(consumer, producer, codecs(check_schema=real_validation()))
+
+    [issue] = issues(producer)
+    assert (issue.osv_id, issue.ecosystem, issue.stage, issue.reason) == (
+        "GHSA-2m34-jcjv-45xf",
+        "PyPI",
+        "pypi-processor",
+        "schema_invalid",
+    )
+    assert "bogus" in issue.detail
+    assert issue.ingest_run_id == 7
+    assert [m.key for m in producer.sent_to("osv.issues")] == ["GHSA-2m34-jcjv-45xf"]
+    assert len(producer.sent_to("osv.processed")) == 1
+    assert outcome == BatchOutcome(consumed=1, processed=1, issues=1, dead_lettered=0)
+    assert consumer.committed == {partition("osv.raw.pypi", 0): 1}
+
+
+def test_a_timestamp_the_schema_rejects_but_the_processor_accepts_is_an_issue() -> None:
+    """OSV wants a Z suffix; the processor reads any offset, the schema objects."""
+    payload = django_with(modified="2024-09-20T15:46:33+00:00")
+    producer = FakeProducer()
+
+    drain(
+        FakeConsumer(checked(payload)), producer, codecs(check_schema=real_validation())
+    )
+
+    assert [i.reason for i in issues(producer)] == ["schema_invalid"]
+    assert len(producer.sent_to("osv.processed")) == 1
+
+
+def test_one_record_can_have_several_issues() -> None:
+    """An unknown version and a violation are separate findings, in order."""
+    payload = django_with(schema_version="1.10.0", bogus=1)
+    producer = FakeProducer()
+
+    outcome = drain(
+        FakeConsumer(checked(payload)), producer, codecs(check_schema=real_validation())
+    )
+
+    assert [i.reason for i in issues(producer)] == [
+        "unknown_schema_version",
+        "schema_invalid",
+    ]
+    assert outcome == BatchOutcome(consumed=1, processed=1, issues=2, dead_lettered=0)
+
+
+def test_a_clean_record_produces_no_issue() -> None:
+    """The real Django advisory is valid under its declared schema."""
+    producer = FakeProducer()
+
+    outcome = drain(
+        FakeConsumer(checked(django_payload())),
+        producer,
+        codecs(check_schema=real_validation()),
+    )
+
+    assert producer.sent_to("osv.issues") == []
+    assert outcome == BatchOutcome(consumed=1, processed=1, issues=0, dead_lettered=0)
+
+
+def test_a_dead_lettered_record_gets_no_issue() -> None:
+    """Issues are for records that went through; a rejected one has its dead letter."""
+    payload = django_with(id="GHSA-other", bogus=1)
+    producer = FakeProducer()
+
+    outcome = drain(
+        FakeConsumer(checked(payload)), producer, codecs(check_schema=real_validation())
+    )
+
+    assert producer.sent_to("osv.issues") == []
+    assert outcome == BatchOutcome(consumed=1, processed=0, issues=0, dead_lettered=1)
+
+
+def test_an_unconfirmed_issue_blocks_the_commit() -> None:
+    """The record isn't acknowledged until its issue is safely on osv.issues."""
+    consumer = FakeConsumer(checked(django_with(bogus=1)))
+    producer = FakeProducer(fail_keys=frozenset({"GHSA-2m34-jcjv-45xf"}))
+
+    with pytest.raises(PublishIncompleteError):
+        drain(consumer, producer, codecs(check_schema=real_validation()))
+
+    assert consumer.committed == {}
+
+
+def test_an_issue_that_cannot_be_encoded_dead_letters_the_record() -> None:
+    """Nothing is half-sent: no advisory without its issue, and no endless retry."""
+
+    def cannot_encode(issue: IngestIssue) -> bytes:
+        raise MessageSerialisationError
+
+    producer = FakeProducer()
+
+    outcome = drain(
+        FakeConsumer(checked(django_with(bogus=1))),
+        producer,
+        codecs(check_schema=real_validation(), issue_writer=cannot_encode),
+    )
+
+    assert producer.sent_to("osv.processed") == []
+    assert producer.sent_to("osv.issues") == []
+    assert [letter.error_type for letter in letters(producer)] == [
+        "MessageSerialisationError"
+    ]
+    assert outcome == BatchOutcome(consumed=1, processed=0, issues=0, dead_lettered=1)

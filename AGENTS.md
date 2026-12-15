@@ -15,14 +15,17 @@ Ingest OSV feeds through Kafka. By the end of the week: hit an endpoint and have
 ## Layout
 
 ```
-src/config/           # Django project; settings read env, fail loudly
-src/advisories/       # Django app: Advisory, AdvisorySource; services.store_advisory (upsert rule)
+src/config/           # Django project; settings read env, fail loudly; admin_mixins (ReadOnlyAdminMixin)
+src/advisories/       # Django app: Advisory, AdvisorySource, admin; services.store_advisory (upsert rule)
 src/ingestion/        # Django app: IngestRun, sources, publish, runs, provisioning, avro, kafka,
                       #   loop (consume-until-stopped), processor, sink, dlq (dead_letter, to_dlq),
+                      #   issues (new_issue, to_issues_topic), osv_schemas (load_validators), admin,
                       #   shutdown (stop_on_signals), jobs (real wiring), commands
-src/osv_pipeline/     # pure Python, no Django/I/O: messages (RawRecord, ProcessedAdvisory, DeadLetter),
-                      #   schema (OsvRecord), process(), ecosystems/<eco>.py (ProcessorSpec + version)
+src/osv_pipeline/     # pure Python, no Django/I/O: messages (RawRecord, ProcessedAdvisory, IngestIssue,
+                      #   DeadLetter), schema (OsvRecord), schema_validation (validate_schema),
+                      #   process(), ecosystems/<eco>.py (ProcessorSpec + version)
 schemas/<type>/vN.avsc  # Avro contract; copied to /app/schemas; settings.AVRO_SCHEMAS_DIR
+schemas/osv/<version>/schema.json  # all 25 released OSV JSON Schemas, 1.0.0 to 1.9.3; never edited
 tests/                # mirrors src/; tests/ is a package (pythonpath ".") so helpers import
 tests/ingestion/codecs.py # real-Avro dead-letter codec + osv_fixture(); shared by stage tests
 tests/ingestion/fakes.py  # FakeProducer, FakeConsumer (serves from committed offsets, so
@@ -37,6 +40,9 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 - **Exceptions carry their message in `__init__`** (ruff TRY003 proper); raise sites are `raise XError() from exc`. For Django's `CommandError`, pass `str(exc)`.
 - Kafka collaborators are injected as Protocols (`ProducerLike`, `ConsumerLike`) so tests use fakes. Real wiring lives only in `ingestion/jobs.py`.
 - Stages: consume batch → route each message to an `Outbound` (output topic or `osv.dlq`) → `send_and_flush` once → bare `consumer.commit(asynchronous=False)` only if complete. We decide *when* to commit; librdkafka's stored offsets (`enable.auto.offset.store`, set explicitly) decide *which*. Don't compute offsets by hand unless processing stops being one synchronous batch at a time. Per-record failures are dead-lettered; infrastructure failures raise and the service restarts (`restart: unless-stopped`).
+- Schema findings are issues, never rejections. `validate_schema` (pure) returns `SchemaFinding`s, one `schema_invalid` per record plus `unknown_schema_version` when the declared version isn't vendored. The processor emits them to `osv.issues` beside the processed advisory. Only what the processor can't read (bad JSON, bad `modified`, id/key mismatch) is dead-lettered.
+- The processor has three outputs (`osv.processed`, `osv.issues`, `osv.dlq`) in one `send_and_flush`, then the commit. `route` returns a tuple of `Outbound`. An issue that can't be encoded dead-letters the whole record.
+- Admin classes for pipeline-owned data use `ReadOnlyAdminMixin` first in the bases.
 - Bump a processor's `version` in `osv_pipeline/ecosystems/<eco>.py` whenever its output changes.
 - No positional tuples as records: use frozen Pydantic models (`MessagePosition`, `DeliveryTracker`, test `Produced`, test `PartitionRef`). Frozen models are hashable, so they can key dicts. Tuples only for homogeneous immutable sequences (`tuple[TopicSpec, ...]`). Non-Pydantic field types need `arbitrary_types_allowed`.
 - Producers never register schemas (`auto.register.schemas: False`); `ensure_topics` registers and sets `BACKWARD_TRANSITIVE`. New schema versions: add a new `vN.avsc`, keep old ones, every new field has a default, strings not enums.
@@ -93,10 +99,31 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 - Real-COMMIT behaviour needs `@pytest.mark.django_db(transaction=True)`; the default wraps each test in a transaction, so inner `atomic()` blocks are savepoints.
 - `osv.processed` holds about 9,104 duplicate messages from a partition-2 replay until compaction runs; the sink treats them as `unchanged`.
 
+## Decisions (Task 4)
+
+- Dead letters are data-quality failures nobody re-drives, so there is no `DeadLetter` table, no `dlq-sink` and no re-drive. Issues, dead letters and batch counters go to ClickHouse in Task 4b, as one `ingest_issues` table (`outcome` accepted/rejected) and a `sink_batches` table. Two Kafka topics stay, because the payloads differ (dead letters carry original bytes). `IngestRun` stays in Postgres: it is state, and holds the cursor.
+- Measured before building: all 27,280 PyPI records are schema-valid under their declared version. Other findings (MAL has no severity, 157 records carry other ecosystems, four range shapes, 11 PYSEC with nothing to match) are in `plan.md` gaps, for Task 6 and matching.
+- One `schema_invalid` issue per record (first error path and message, "(and N more)", capped at 300 chars). Version choice: declared, else closest older, else oldest; absent means 1.0.0 (OSV spec); garbage means newest.
+- Issue key is the OSV ID. `ingest_issue/v1` is registered on `osv.issues-value` by `ensure_topics` (schema id 9 here). `ProcessorCodecs` fields are `check_schema` and `write_issue`. No processor version bump, because `osv.processed` output didn't change.
+- Admin is read-only (`config/admin_mixins.py`): advisories rebuild from Kafka, and runs carry the cursor. whitenoise 6.12 with default (non-manifest) storage; `collectstatic` runs in the Dockerfile with dummy env on that one `RUN`.
+- `jsonschema` 4.26 runs at about 1,700 records/s, so a full PyPI replay takes about 16 s of validation on top of the processor's 5.
+- `settings.AVRO_SCHEMAS_DIR` now also locates `schemas/osv/`. The name is a small lie (Boy Scout candidate).
+
+## Gotchas (Task 4)
+
+- zsh ties the variable `path` to `PATH`. A `for path in ...` loop wipes the command search path (`command not found: curl`). Use another name.
+- A Pydantic field named `validate` shadows the deprecated `BaseModel.validate`. pyrefly catches it. Use `check_schema`.
+- jsonschema reports all unexpected properties as one `additionalProperties` error. Count errors, not properties, in tests.
+- The OSV schema's `id` pattern allows known prefixes only, so `DEMO-*` IDs get a second error.
+- A non-editable field (`auto_now`) in an admin inline's `fields` must also be in `readonly_fields`, or the form build fails.
+- whitenoise warns when `STATIC_ROOT` doesn't exist. On the host nobody runs `collectstatic`, so pytest filters that warning.
+- Running `ruff format` rewraps lines, so a scripted string edit written against the old text can stop matching. Re-read the file first.
+- `DEMO-SCHEMA-1` (planted for the Task 4 demo) went through to Postgres. 27,281 advisories now. Compaction keeps it on the topics.
+
 ## Status
 
-Done: Tasks 1-3. 27,280 advisories and 27,280 sources in Postgres (647 withdrawn, 12,182 MAL), rebuildable by truncating and rewinding `osv-postgres-sink`. 113 unit + 5 integration tests green.
+Done: Tasks 1-4. 27,281 advisories in Postgres (one is the `DEMO-SCHEMA-1` plant), rebuildable by truncating and rewinding `osv-postgres-sink`. 188 unit + 6 integration tests green.
 
-Next: Task 4: sink `osv.dlq` into a `DeadLetter` table, `IngestIssue`, `SinkBatch`, admin for all of it, whitenoise; decide on a re-drive command.
+Next: Task 4b: ClickHouse sink for issues, dead letters and batch counters (compose service, `ingest_issues`, `sink_batches`). Decide: Kafka engine reading Avro through the registry (verify first) or a Python consumer; how batch counters arrive; replay behaviour (`ReplacingMergeTree` or accept duplicates).
 
-Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; admin unstyled until whitenoise (Task 4); `django-celery-beat` unused (decide in Task 8); dead letters only in Kafka until Task 4, no re-drive; tombstones not special-cased; processor and sink have no healthchecks; fresh stack needs `migrate` + `ensure_topics` before the services (no init service yet).
+Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; `django-celery-beat` unused (decide in Task 8); issues and dead letters only in Kafka until Task 4b, no re-drive; tombstones not special-cased; processor and sink have no healthchecks; fresh stack needs `migrate` + `ensure_topics` before the services (no init service yet); a new OSV schema release needs a vendored directory by hand.

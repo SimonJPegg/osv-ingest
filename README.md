@@ -12,14 +12,16 @@ Ingests vulnerability data from [osv.dev](https://osv.dev) and gates package pul
 
 ```mermaid
 flowchart LR
-    OSV[(OSV bucket)] --> PI[pypi_ingest] --> RAW[[osv.raw.pypi]]
+    OSV[(OSV bucket)] -.manual download.-> ZIP[zip file] --> PI[pypi_ingest] --> RAW[[osv.raw.pypi]]
+    PI <--> RUN[(IngestRun + cursor)]
     RAW --> PP[PyPI processor] --> PROC[[osv.processed]] --> S[Postgres sink]
     S --> DB[(advisories tables)]
     PP -->|records it can't handle| DLQ[[osv.dlq]]
+    PP -->|caveats on records that went through| ISS[[osv.issues]]
     S -->|rows it can't store| DLQ
 ```
 
-Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), the `pypi-processor` service → `osv.processed` with failures on `osv.dlq` (Task 2), and the `postgres-sink` service → the `advisories` tables (Task 3). Nothing reads `osv.dlq` yet (Task 4).
+Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), the `pypi-processor` service → `osv.processed` with failures on `osv.dlq` (Task 2), the `postgres-sink` service → the `advisories` tables (Task 3), and schema checks in the processor that report caveats on `osv.issues`, plus a read-only admin (Task 4). Nothing reads `osv.dlq` or `osv.issues` yet. That's Task 4b (ClickHouse).
 
 ## Running it
 
@@ -31,9 +33,12 @@ docker compose run --rm web python manage.py ensure_topics  # topics + schemas; 
 uv run --env-file .env python src/manage.py pypi_ingest --zip /tmp/pypi_all.zip
 docker compose logs -f pypi-processor   # one line per batch of up to 500
 docker compose logs -f postgres-sink    # created / updated / unchanged / stale per batch
+docker compose run --rm web python manage.py createsuperuser   # once, then http://localhost:8000/admin/
 ```
 
 The processor and the sink run all the time. `ensure_topics` must have run before it starts, because producers aren't allowed to register schemas. After changing code, `docker compose up -d --build pypi-processor postgres-sink`.
+
+The admin shows runs, advisories and their ecosystem slices. It's read-only on purpose. Advisories are rebuilt from Kafka and runs are an audit trail.
 
 `pypi_ingest --zip` bootstraps an ecosystem once. A second run is refused, because republishing an old export could overwrite newer data.
 
@@ -74,7 +79,7 @@ docker compose exec postgres psql -U osv -d osv -c "TRUNCATE advisories_advisory
 docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 \
   --group osv-postgres-sink --topic osv.processed --reset-offsets --to-earliest --execute
 docker compose start postgres-sink
-# dead letters: the same avro console consumer, with --topic osv.dlq
+# dead letters and issues: the same avro console consumer, with --topic osv.dlq or osv.issues
 # registered schemas and compatibility
 curl localhost:8081/subjects
 curl localhost:8081/config/osv.raw.pypi-value
@@ -84,11 +89,11 @@ curl localhost:8081/config/osv.raw.pypi-value
 
 | Path | What it is |
 |---|---|
-| `src/config/` | The Django *project*: settings, root URLs, health view |
-| `src/advisories/` | Django app holding the data: `Advisory`, `AdvisorySource`, and `services.store_advisory()` (the upsert rule) |
-| `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor and sink loops, dead letters, commands |
-| `src/osv_pipeline/` | Plain Python, no Django, no I/O: message models, OSV parsing, `process()`, one module per ecosystem |
-| `schemas/` | Avro contract files, one per message type and version. Never edit a released one |
+| `src/config/` | The Django *project*: settings, root URLs, health view, and the read-only admin mixin shared by both apps |
+| `src/advisories/` | Django app holding the data: `Advisory`, `AdvisorySource`, their admin, and `services.store_advisory()` (the upsert rule) |
+| `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor and sink loops, dead letters, issues, the OSV schema loader, commands |
+| `src/osv_pipeline/` | Plain Python, no Django, no I/O: message models, OSV parsing, `process()`, schema validation, one module per ecosystem |
+| `schemas/` | Avro contract files, one per message type and version. Never edit a released one. `schemas/osv/` holds the 25 released OSV JSON Schema versions |
 | `tests/` | pytest tests mirroring `src/`; `tests/integration/` needs the compose stack |
 | `Dockerfile` | Multi-stage build; gunicorn as a non-root user |
 | `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry` |
@@ -138,13 +143,33 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **`bytes` vs `string`.** A dead letter's original value is Avro `bytes`, because the thing that failed may not be valid UTF-8 or valid Avro. JSON couldn't carry it, which is why the processor tests encode dead letters with the real Avro schema.
 - **Schema ID in the bytes.** A dead letter's original value starts with `\x00\x00\x00\x00\x03`: the magic byte, then schema ID 3 (`raw_record/v1`).
 
+### Data quality and issues (Task 4)
+- **Two kinds of schema.** Avro describes our own messages. The OSV JSON Schema describes the records OSV sends us. They check different things and never overlap.
+- **Valid, precise, identifiable.** That's how OSV's [data quality page](https://google.github.io/osv.dev/data_quality.html) splits it. We check *valid*. *Precise* needs the registry or version parsing (is `fixed` after `introduced`, does the package exist). That's later work.
+- **We measured first.** All 27,280 PyPI records pass their declared schema. Zero findings. OSV validates on import, so the check is a tripwire for later feeds and bad days, not a cleaner for today's data.
+- **A finding is an issue, not a rejection.** The feed mixes schema versions 1.7.3 to 1.9.3, and the schema forbids unknown properties. Rejecting would drop real advisories. The record goes through to `osv.processed` and a note goes to `osv.issues`.
+- **One issue per record.** `reason` is `schema_invalid`, with the first error's JSON path and message and "(and N more)". Counts are of records, not errors.
+- **Which schema.** The one the record declares. No `schema_version` means 1.0.0, which is what the OSV spec says. A version we don't hold is flagged `unknown_schema_version` and checked against the closest older one. All 25 released versions are vendored, 1.0.0 to 1.9.3.
+- **Dead letter or issue?** A `modified` of `"yesterday"` is a dead letter, because the processor can't read it. A `modified` ending `+00:00` instead of `Z` is an issue. The processor reads it fine and the schema objects.
+- **The same rule, one more output.** The processor writes `osv.processed`, `osv.issues` and `osv.dlq` in one flush, then commits. An issue that can't be encoded dead-letters the whole record, so nothing is half-sent.
+- **The schema reads the `id` too.** It only allows known prefixes. `DEMO-SCHEMA-1` is flagged for that as well as for its extra property.
+
+### The admin and static files (Task 4)
+- **Why the admin was unstyled.** `runserver` serves `/static/` itself. Gunicorn doesn't. The CSS was a 404.
+- **Whitenoise.** Middleware that serves `STATIC_ROOT`. `collectstatic` copies every app's static files there, and the Dockerfile runs it at build time. The dummy settings values it needs are set on that one `RUN`, not as `ENV`, so they never reach the image.
+- **Read-only admin.** Django asks `has_add_permission`, `has_change_permission` and `has_delete_permission` before it draws a button. `ReadOnlyAdminMixin` answers no to all three, even for a superuser. With no change permission the detail page is view-only and a hand-made POST gets a 403. The mixin goes *first* in the bases, so Python finds its methods before `ModelAdmin`'s.
+- **No N+1.** `list_select_related` on the sources list means one JOIN, not a query per row. A test checks that 1 row and 11 rows cost the same number of queries.
+- **Prefix search.** `search_fields = ("^osv_id",)` becomes `LIKE 'GHSA-2m%'`, which the `_like` index serves. A plain contains-search would scan every row.
+
 ## Documented gaps
 
 - No per-record history, so we can't yet reproduce what an advisory said when a decision was made.
 - GRADLE's rank and DTLA vs DTSA in Cloudsmith's priority table are unconfirmed: questions for the team.
 - `ensure_topics` creates missing topics but doesn't change the config of existing ones.
 - A process killed mid-run leaves its `IngestRun` as `running`.
-- Dead letters live only in Kafka (30 days) until the sink stores them in Task 4. There's no re-drive command yet.
+- Dead letters and issues live only in Kafka (30 days and 14 days) until Task 4b puts them in ClickHouse. There's no re-drive. The failures are data quality, not retries.
+- Data-quality findings from the PyPI measurement are in `plan.md`'s gaps. MAL records have no severity, 157 records carry other ecosystems' entries, and range shapes vary.
+- The Task 4 demo planted `DEMO-SCHEMA-1`. It has an unknown property, so it has an issue, and it went through to Postgres as a real advisory (27,281 now). Delete it from `advisories_advisory` if it bothers you. It stays on the compacted topics.
 - The Task 2 demo planted three bad messages (`DEMO-BROKEN-1`, `DEMO-MISKEYED-1`, `DEMO-GARBAGE-1`) on `osv.raw.pypi`. Compaction keeps them, so a replay dead-letters them again.
 - Tombstones (a null value, Kafka's "delete this key") aren't treated specially. The processor would dead-letter one.
 - The processor has no healthcheck, so `docker compose ps` can't tell "running" from "stuck". Its lag is the signal for now.
@@ -155,5 +180,6 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 1: Kafka + Schema Registry, raw PyPI ingest from a local zip
 - [x] Task 2: PyPI processor → `osv.processed`, dead letters → `osv.dlq`
 - [x] Task 3: Postgres sink: 27,280 advisories, rebuildable from Kafka
-- [ ] Task 4: dead letters, issues and runs in the admin
+- [x] Task 4: schema validation, issues on `osv.issues`, read-only admin
+- [ ] Task 4b: ClickHouse sink for issues, dead letters and batch counters
 - [ ] Tasks 5–9: identity, affected packages, sync, Celery, Debian

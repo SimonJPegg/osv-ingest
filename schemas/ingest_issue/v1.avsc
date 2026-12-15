@@ -1,0 +1,15 @@
+{
+  "type": "record",
+  "name": "IngestIssue",
+  "namespace": "osv_ingest.issues",
+  "doc": "A caveat on a record that went through the pipeline. Keyed by OSV ID on osv.issues.",
+  "fields": [
+    {"name": "osv_id", "type": "string"},
+    {"name": "ecosystem", "type": "string"},
+    {"name": "stage", "type": "string", "doc": "Which stage noticed it, e.g. pypi-processor."},
+    {"name": "reason", "type": "string", "doc": "A short code such as schema_invalid. A string, not an enum, so new reasons never break old readers."},
+    {"name": "detail", "type": "string", "doc": "What exactly was wrong, e.g. the JSON path and message."},
+    {"name": "occurred_at", "type": {"type": "long", "logicalType": "timestamp-micros"}},
+    {"name": "ingest_run_id", "type": ["null", "long"], "default": null, "doc": "The IngestRun that published the record, when known."}
+  ]
+}

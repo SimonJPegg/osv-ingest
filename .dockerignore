@@ -1,4 +1,5 @@
 .venv/
+src/staticfiles/
 .git/
 .env
 __pycache__/

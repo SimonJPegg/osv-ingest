@@ -81,7 +81,7 @@ def test_any_other_admin_error_is_raised() -> None:
 
 
 def test_every_subject_checks_all_past_versions() -> None:
-    """Subjects without a schema yet are still locked down before first use."""
+    """Every topic subject is locked to BACKWARD_TRANSITIVE and has its schema."""
     registry = FakeRegistry()
 
     configure_subjects(registry, topic_specs())  # type: ignore[arg-type]
@@ -95,6 +95,7 @@ def test_every_subject_checks_all_past_versions() -> None:
     assert registry.registered == [
         "osv.raw.pypi-value",
         "osv.processed-value",
+        "osv.issues-value",
         "osv.dlq-value",
     ]
 

@@ -8,7 +8,12 @@ import fastavro
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
+from osv_pipeline.messages import (
+    DeadLetter,
+    IngestIssue,
+    ProcessedAdvisory,
+    RawRecord,
+)
 
 
 def avsc(ref: str) -> dict[str, Any]:
@@ -67,6 +72,20 @@ def sample_dead_letter(**overrides: Any) -> DeadLetter:
     return DeadLetter(**(fields | overrides))
 
 
+def sample_issue(**overrides: Any) -> IngestIssue:
+    """A valid ingest issue, overriding only what a test cares about."""
+    fields: dict[str, Any] = {
+        "osv_id": "GHSA-2m34-jcjv-45xf",
+        "ecosystem": "PyPI",
+        "stage": "pypi-processor",
+        "reason": "schema_invalid",
+        "detail": "/affected/0: Additional properties are not allowed",
+        "occurred_at": datetime(2026, 12, 14, 13, 0, tzinfo=UTC),
+        "ingest_run_id": 7,
+    }
+    return IngestIssue(**(fields | overrides))
+
+
 def avro_round_trip(ref: str, message: BaseModel) -> dict[str, Any]:
     """Encode with the .avsc and decode again, as a consumer would."""
     schema = fastavro.parse_schema(avsc(ref))
@@ -82,6 +101,7 @@ def avro_round_trip(ref: str, message: BaseModel) -> dict[str, Any]:
         ("raw_record/v1", RawRecord),
         ("processed_advisory/v1", ProcessedAdvisory),
         ("dead_letter/v1", DeadLetter),
+        ("ingest_issue/v1", IngestIssue),
     ],
 )
 def test_model_and_avsc_declare_the_same_fields(
@@ -109,6 +129,8 @@ def test_model_and_avsc_declare_the_same_fields(
             "processed_advisory/v1",
             sample_processed(withdrawn=datetime(2022, 2, 22, tzinfo=UTC)),
         ),
+        ("ingest_issue/v1", sample_issue()),
+        ("ingest_issue/v1", sample_issue(ingest_run_id=None)),
         ("dead_letter/v1", sample_dead_letter()),
         (
             "dead_letter/v1",
@@ -127,6 +149,8 @@ def test_model_and_avsc_declare_the_same_fields(
         "processed",
         "processed-nulls",
         "processed-withdrawn",
+        "issue",
+        "issue-no-run",
         "dead-letter",
         "dead-letter-nulls",
     ],
@@ -142,14 +166,18 @@ def test_naive_datetimes_are_rejected() -> None:
         sample_raw(fetched_at=datetime(2026, 12, 14, 12, 0))
 
 
-@pytest.mark.parametrize("factory", [sample_raw, sample_processed, sample_dead_letter])
+@pytest.mark.parametrize(
+    "factory", [sample_raw, sample_processed, sample_issue, sample_dead_letter]
+)
 def test_unknown_fields_are_rejected(factory: Any) -> None:
     """A typo'd field name must fail rather than vanish on serialisation."""
     with pytest.raises(ValidationError):
         factory(osv_idd="typo")
 
 
-@pytest.mark.parametrize("factory", [sample_raw, sample_processed, sample_dead_letter])
+@pytest.mark.parametrize(
+    "factory", [sample_raw, sample_processed, sample_issue, sample_dead_letter]
+)
 def test_messages_are_immutable(factory: Any) -> None:
     """A message is a fact about what happened; it must not change afterwards."""
     message = factory()

@@ -33,6 +33,20 @@ class ProcessedAdvisory(BaseModel):
     payload: str
 
 
+class IngestIssue(BaseModel):
+    """In-code mirror of schemas/ingest_issue/v1.avsc: a caveat on a passed record."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    osv_id: str
+    ecosystem: str
+    stage: str
+    reason: str
+    detail: str
+    occurred_at: AwareDatetime
+    ingest_run_id: int | None = None
+
+
 class DeadLetter(BaseModel):
     """In-code mirror of schemas/dead_letter/v1.avsc: a message a stage gave up on."""
 

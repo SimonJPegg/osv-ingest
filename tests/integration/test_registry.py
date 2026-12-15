@@ -13,7 +13,12 @@ from ingestion.avro import (
     load_schema,
     registry_client,
 )
-from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
+from osv_pipeline.messages import (
+    DeadLetter,
+    IngestIssue,
+    ProcessedAdvisory,
+    RawRecord,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -62,6 +67,19 @@ def sample_dead_letter() -> DeadLetter:
     )
 
 
+def sample_issue() -> IngestIssue:
+    """An issue with its optional run ID set."""
+    return IngestIssue(
+        osv_id="GHSA-2m34-jcjv-45xf",
+        ecosystem="PyPI",
+        stage="pypi-processor",
+        reason="schema_invalid",
+        detail="/: Additional properties are not allowed ('bogus' was unexpected)",
+        occurred_at=datetime(2026, 12, 14, 13, 0, tzinfo=UTC),
+        ingest_run_id=1,
+    )
+
+
 class ThrowawayTopic(BaseModel):
     """A live registry client and a topic name no real subject uses."""
 
@@ -96,9 +114,10 @@ def throwaway_topic() -> Iterator[ThrowawayTopic]:
     [
         ("raw_record/v1", sample_record()),
         ("processed_advisory/v1", sample_processed()),
+        ("ingest_issue/v1", sample_issue()),
         ("dead_letter/v1", sample_dead_letter()),
     ],
-    ids=["raw", "processed", "dead-letter"],
+    ids=["raw", "processed", "issue", "dead-letter"],
 )
 def test_messages_decode_back_through_the_registry(
     throwaway_topic: ThrowawayTopic, ref: str, message: BaseModel

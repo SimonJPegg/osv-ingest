@@ -18,6 +18,7 @@ from ingestion.avro import (
 from ingestion.exceptions import BaselineExistsError
 from ingestion.kafka import (
     dlq_topic,
+    issues_topic,
     make_consumer,
     make_producer,
     processed_topic,
@@ -25,11 +26,13 @@ from ingestion.kafka import (
 )
 from ingestion.loop import run_until_stopped
 from ingestion.models import IngestRun
+from ingestion.osv_schemas import load_validators
 from ingestion.processor import ProcessorCodecs, process_batch
 from ingestion.runs import ingest_zip
 from ingestion.sink import SinkCodecs, sink_batch, sink_group
 from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
 from osv_pipeline.process import ProcessorSpec
+from osv_pipeline.schema_validation import validate_schema
 
 type BatchHandler = Callable[[list[Message]], object]
 
@@ -86,8 +89,13 @@ def _processor_handler(spec: ProcessorSpec, consumer: Consumer) -> BatchHandler:
     registry = registry_client()
     codecs = ProcessorCodecs(
         read_raw=avro_deserialiser(registry, RawRecord, raw_topic(spec.ecosystem)),
+        # The files are read once here; validate_schema itself does no I/O.
+        check_schema=partial(validate_schema, validators=load_validators()),
         write_processed=avro_serialiser(
             registry, load_schema("processed_advisory/v1"), processed_topic()
+        ),
+        write_issue=avro_serialiser(
+            registry, load_schema("ingest_issue/v1"), issues_topic()
         ),
         write_dead_letter=_dead_letter_writer(registry),
     )

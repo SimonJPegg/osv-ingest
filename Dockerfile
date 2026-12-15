@@ -12,10 +12,14 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app/src
-# Unprivileged user: a compromised process shouldn't be root in the container.
 RUN useradd --system --no-create-home app
 COPY --from=builder /app/.venv /app/.venv
 COPY src/ /app/src/
+# collectstatic imports settings, which refuses to start without these. The values
+# exist only for this one command: they are not ENV, so they never reach the image.
+RUN DJANGO_SECRET_KEY=build-only POSTGRES_DB=build POSTGRES_USER=build \
+    POSTGRES_PASSWORD=build KAFKA_BOOTSTRAP_SERVERS=build SCHEMA_REGISTRY_URL=build \
+    python manage.py collectstatic --noinput
 # The Avro contract; settings.AVRO_SCHEMAS_DIR points here.
 COPY schemas/ /app/schemas/
 USER app

@@ -52,6 +52,9 @@ AVRO_SCHEMAS_DIR = BASE_DIR.parent / "schemas"
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    # Directly after SecurityMiddleware, so static files are answered before anything
+    # else runs. Gunicorn doesn't serve /static/ itself.
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -130,3 +133,6 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.0/howto/static-files/
 
 STATIC_URL = "static/"
+# Where `collectstatic` gathers the admin's CSS/JS and whitenoise serves them from.
+# The Dockerfile runs it at build time, so the image carries the files.
+STATIC_ROOT = BASE_DIR / "staticfiles"

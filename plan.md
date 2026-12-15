@@ -5,7 +5,7 @@ Ingest OSV advisories through Kafka, with one ingest job per ecosystem: PyPI now
 
 ## Requirements
 - **Per-ecosystem jobs.** `pypi_ingest` does a bulk bootstrap from a zip and an incremental sync from `modified_id.csv` plus `<id>.json`, publishing to `osv.raw.pypi`. Bulk is a management command run through compose. Sync runs on Celery beat every 5 minutes. The cursor lives in Postgres (`IngestRun`) and advances only when a run succeeds.
-- **Topics.** `osv.raw.<ecosystem>` and `osv.processed` are compacted. `osv.issues` (14 days) and `osv.dlq` (30 days) use time-based retention, with Postgres keeping the permanent copy. 3 partitions and a single broker locally. Keys are plain strings: the OSV ID on raw topics, `<ecosystem>/<osv_id>` on `osv.processed`.
+- **Topics.** `osv.raw.<ecosystem>` and `osv.processed` are compacted. `osv.issues` (14 days) and `osv.dlq` (30 days) use time-based retention. ClickHouse keeps the permanent copy of both, as one `ingest_issues` table (Task 4b). 3 partitions and a single broker locally. Keys are plain strings: the OSV ID on raw topics, `<ecosystem>/<osv_id>` on `osv.processed`.
 - **Avro.**
   - The raw value is an envelope: OSV ID, ecosystem, `modified`, fetched time, source, and the original JSON as a string. The processed, issue and dead-letter values are fully modelled.
   - `.avsc` files in the repo are the contract, and every past version is kept. Subjects use `BACKWARD_TRANSITIVE` compatibility, because compacted topics get replayed across all past versions. Every new field has a default. Open-ended values (reason codes, range types, link kinds, event kinds) are strings, never Avro enums.
@@ -22,7 +22,7 @@ Ingest OSV advisories through Kafka, with one ingest job per ecosystem: PyPI now
   - Each ecosystem's view of an advisory gets an `AdvisorySource` row (advisory, ecosystem, `modified`, `processor_version`). An ecosystem's affected rows are replaced only when its incoming `(modified, processor_version)` is newer.
   - Advisory-level fields come from the newest `modified` seen across ecosystems.
   - Withdrawn records are kept. A message the sink can't decode or write is dead-lettered.
-- **Metrics.** `IngestRun` per fetch run (fetched, published and out-of-scope counts, cursor), `SinkBatch` per sink batch (created, updated and unchanged counts, offset range), `IngestIssue` per caveat on a record that went through (reasons: `schema_invalid`, `unknown_schema_version`, `unknown_prefix`, `no_purl`, `invalid_purl`, `fetch_error`, `feed_line_malformed`), `DeadLetter` per message a stage could not handle, and structured loguru lines. All of them are visible in the Django admin.
+- **Metrics.** `IngestRun` per fetch run (fetched, published and out-of-scope counts, cursor), a `sink_batches` row in ClickHouse per sink batch (stage, created, updated, unchanged, stale and dead-lettered counts), and an `ingest_issues` row in ClickHouse per finding: either a caveat on a record that went through (`accepted`) or a dead letter (`rejected`). Issue reasons: `schema_invalid`, `unknown_schema_version`, `unknown_prefix`, `no_purl`, `invalid_purl`, `fetch_error`, `feed_line_malformed`; a dead letter's reason is its error type. Structured loguru lines cover everything until Task 4b. Runs and advisories are visible in the Django admin; issues and batches are queried in ClickHouse.
 - **Republish guard.** `--zip` only bootstraps an ecosystem with no baseline. A downloaded bulk load counts as a rebuild. Bulk and sync for one ecosystem never overlap, enforced by a Postgres advisory lock.
 - **Dead-letter queue (added in Task 2).** One `osv.dlq` topic for every stage. A dead letter carries the stage, error type, message and cause, source topic/partition/offset, the original key and value bytes verbatim, OSV ID and ecosystem when known, and the time. A message's offset is committed only once it is confirmed on its output topic or on `osv.dlq`. Per-record failures (undecodable bytes, bad JSON, id/key mismatch, unencodable output) are dead-lettered; infrastructure failures (unconfirmed flush, broker errors, registry outages) are not, and crash the stage to be retried. Data-quality caveats on records that did go through stay on `osv.issues`.
 - **Delivery.** At-least-once with idempotent consumers. Offsets are committed only after the producer flushes or the database commits. No Kafka transactions.
@@ -61,7 +61,10 @@ flowchart LR
     subgraph pg["Postgres"]
         RUN[(IngestRun + cursor)]
         ADV[(advisories tables)]
-        OPS[(SinkBatch, IngestIssue, DeadLetter)]
+    end
+
+    subgraph ch["ClickHouse (Task 4b)"]
+        CHD[(ingest_issues, sink_batches)]
     end
 
     OSV --> ING
@@ -75,13 +78,14 @@ flowchart LR
     PROCR --> DLQ
 
     PROC --> S[Postgres sink]
-    ISS --> S
-    DLQ --> S
     S --> ADV
-    S --> OPS
     S --> DLQ
 
-    PROC -.later.-> CH[ClickHouse sink]
+    ISS --> CHS[ClickHouse sink]
+    DLQ --> CHS
+    CHS --> CHD
+    S -.counters.-> CHD
+    PROC -.later.-> CHD
 ```
 
 Ecosystems: PyPI is built (`pypi_ingest`, PyPI processor, `osv.raw.pypi`). Debian follows in Task 9 with the same shape (`debian_ingest`, Debian processor, `osv.raw.debian`). Each ecosystem has its own ingest job, raw topic and processor. They share `osv.processed`, `osv.issues`, `osv.dlq` and the sink.
@@ -89,16 +93,17 @@ Ecosystems: PyPI is built (`pypi_ingest`, PyPI processor, `osv.raw.pypi`). Debia
 Notes on the diagram:
 
 - `<-->` on `IngestRun`: the ingest job reads the last cursor and writes the new one.
-- The sink both reads `osv.dlq` (to store its own and the processors' failures in `DeadLetter`) and writes to it (rows Postgres rejects).
+- The ClickHouse sink reads both `osv.issues` and `osv.dlq` into one `ingest_issues` table, with an `outcome` column (`accepted` or `rejected`). The topics stay separate because their payloads differ: a dead letter carries the original bytes and source position, an issue is a small note. Nobody re-drives dead letters; they are data-quality failures.
+- Until Task 4b, issues and dead letters are read from Kafka with the console consumer, and batch counters are in the log lines.
 - Every topic's value schema is registered in the Schema Registry by `ensure_topics`. Producers never register schemas.
-- Built so far: ingest, processor and sink for PyPI (Tasks 1 to 3). `osv.issues`, sink reads of `osv.dlq`, `SinkBatch`/`IngestIssue`/`DeadLetter`, Celery beat, Debian and ClickHouse are not built yet.
+- Built so far: ingest, processor and sink for PyPI (Tasks 1 to 3). `osv.issues`, the ClickHouse sink, Celery beat and Debian are not built yet.
 
 | Unit | Holds | Rule |
 |---|---|---|
 | `schemas/` | `.avsc` per message type, one file per version (`raw_record/v1.avsc`, `processed_advisory/v1..v3.avsc`, `dead_letter/v1.avsc`, `ingest_issue/v1.avsc`) | The contract. Every new field has a default |
 | `src/osv_pipeline/` | OSV input models, message models, `identity.py`, `purls.py`, shared processing, `ecosystems/pypi.py` (later `debian.py`) | Plain Python. No Django, no I/O |
 | `src/advisories/` (Django app) | `Advisory`, `AdvisorySource`, `AdvisoryLink`, `GroupMembership`, `AffectedPackage`, `AffectedRange`, `Severity`, admin | Read by this week's matching |
-| `src/ingestion/` (Django app) | `IngestRun`, `SinkBatch`, `IngestIssue`, fetch sources, Kafka loops, Avro serialisation, sink, management commands, Celery tasks, admin | Depends on the other two, never the reverse |
+| `src/ingestion/` (Django app) | `IngestRun`, fetch sources, Kafka loops, Avro serialisation, sink, management commands, Celery tasks, admin | Depends on the other two, never the reverse |
 
 Errors: specific exceptions with plain-literal messages (`RecordParseError`, `FeedDownloadError`, `RecordFetchError`, `NoBaselineError`, `MessageDeserialisationError`). The pure core raises them. Each stage turns a per-record failure into an issue and carries on. A failure of a whole run marks the run failed and leaves the cursor alone.
 
@@ -143,23 +148,33 @@ Every task ends with ruff, pyrefly and pytest passing, README (concepts covered)
 - **Tests:** created, unchanged on a replay, updated when newer, ignored when older, and updated on a higher `processor_version` alone. Two ecosystems for the same OSV ID give one `Advisory` and two `AdvisorySource` rows. A crash between the database commit and the offset commit reprocesses without duplicating rows. The withdrawn timestamp is stored.
 - **Demo:** about 27,280 advisories in `psql`. Empty the tables, reset the sink's consumer group with Kafka's CLI, and watch the data return without touching OSV or the processor. Read the migration together.
 
-### Task 4: Dead letters, issues, metrics and the admin
-- **Objective:** every problem is a row, and every run and batch is visible.
+### Task 4: Schema validation, issues on Kafka and the admin (done)
+- **Objective:** the processor reports data-quality caveats as issues on Kafka, and runs and advisories are visible in the Django admin.
 - **Guidance:**
-  - The sink consumes `osv.dlq` into a `DeadLetter` table (every field, original bytes included) and `osv.issues` into `IngestIssue`.
-  - Write `ingest_issue/v1.avsc` (OSV ID, ecosystem, stage, reason as a string, detail, time, nullable run ID) for caveats on records that went through. Schema validation (below) is its first producer, then Tasks 5 and 6.
+  - Write `ingest_issue/v1.avsc` (OSV ID, ecosystem, stage, reason as a string, detail, time, nullable run ID) and register it for `osv.issues`. Schema validation (below) is its first producer, then Tasks 5 and 6.
   - **Schema validation in the PyPI processor.**
-    - Vendor the OSV schema files under `schemas/osv/<version>/schema.json`, taken from the `ossf/osv-schema` tag of the same name (`validation/schema.json`). The PyPI feed declares 1.7.3, 1.7.5, 1.8.0, 1.9.0, 1.9.1, 1.9.2 and 1.9.3. Keep old versions, as with `.avsc` files.
+    - Vendor the OSV schema files under `schemas/osv/<version>/schema.json`, taken from the `ossf/osv-schema` tag of the same name (`validation/schema.json`). Vendor every released version, 1.0.0 to 1.9.3 (25 files; upstream has no 1.7.1), not only the 7 the PyPI feed declares. 1.0.0 is what the spec assumes for a record with no `schema_version`. Keep old versions, as with `.avsc` files.
     - Add `jsonschema` as a pinned dependency. Validators are built once per version.
     - `osv_pipeline` stays free of I/O: `jobs.py` loads the schema files and passes validators in, as it does for the Avro codecs. A pure `validate_schema(payload, validators)` returns findings, and `process()` stays pure.
     - The processor gains a third output, `osv.issues`, using the same flush-then-commit batch as `osv.processed` and `osv.dlq`.
     - Baseline from the measurement pass: all 27,280 PyPI records are valid under their declared version, so a real run produces no issues. The planted records in the demo are the only source.
-  - The sink writes a `SinkBatch` per batch with counters and an offset range.
-  - Admin for runs, batches, dead letters, issues and advisories, with filters by stage, error type, reason and status.
-  - Decide whether to add a re-drive command (send a fixed dead letter back to its source topic) now that there are real ones to practise on.
+  - Admin for `IngestRun`, `Advisory` and `AdvisorySource`, with filters by status, ecosystem and source.
   - Add whitenoise and `STATIC_ROOT`. `collectstatic` runs in the Dockerfile with build-only dummy env values, because settings refuses to start without them. The user creates a superuser.
-- **Tests:** a record with an extra property and one with a bad `modified` each give a `schema_invalid` issue and still reach `osv.processed`; each vendored schema validates a fixture for its version; a missing `schema_version` uses 1.0.0; an unknown version gives `unknown_schema_version`; a dead letter ends up as a `DeadLetter` row with its bytes intact; a replayed dead letter isn't stored twice; batch counters add up; an undecodable message on `osv.dlq` itself is logged loudly and skipped, so the DLQ can never dead-letter into itself.
-- **Demo:** follow Task 2's planted bad records from `osv.dlq` to the admin, error and original bytes included. Plant a record that breaks the schema (an unknown property) and watch it arrive in `osv.processed` and as a `schema_invalid` issue in the admin.
+  - There is no Postgres table for issues, dead letters or batch counters. They go to ClickHouse in Task 4b.
+- **Tests:** a record with an extra property, and one whose `modified` ends `+00:00` instead of `Z`, each give a `schema_invalid` issue and still reach `osv.processed` (a `modified` the processor can't read at all is a dead letter, not an issue); a dead-lettered record gets no issue; an unconfirmed issue blocks the commit; an issue that can't be encoded dead-letters its record; each vendored schema validates a fixture for its version; a missing `schema_version` uses 1.0.0; an unknown version gives `unknown_schema_version`; the issue message round-trips through `ingest_issue/v1`.
+- **Demo:** browse advisories and runs in the admin. Plant a record that breaks the schema (an unknown property) and read its issue with the console consumer on `osv.issues`.
+- **As built:** `ProcessorCodecs` gained `check_schema` and `write_issue`, and `BatchOutcome` gained `issues`. `ingestion/issues.py` mirrors `dlq.py`. The processor's `osv.processed` output didn't change, so no version bump. The demo record `DEMO-SCHEMA-1` also reached Postgres.
+
+### Task 4b: ClickHouse sink for issues, dead letters and batch counters
+- **Objective:** one place to ask "what went wrong, where and how often", across issues, dead letters and sink batches.
+- **Guidance:**
+  - Add a pinned `clickhouse` service to compose.
+  - `ingest_issues` table: time, `outcome` (`accepted` for an issue, `rejected` for a dead letter), stage, reason (the issue's reason, or the dead letter's error type), detail, OSV ID, ecosystem, nullable run ID, and the source topic, partition and offset where known. Dead letters keep their source position and not the original bytes: the bytes stay in Kafka for 30 days.
+  - `sink_batches` table: time, stage and the `SinkOutcome` counters.
+  - Decide how data gets in: ClickHouse's Kafka engine reading Avro through the registry (to verify first), or a small Python consumer using the same loop as the other stages. Also decide how batch counters reach it: a `osv.sink_batches` topic read like the others, or a direct insert.
+  - Decide how replays behave: `ReplacingMergeTree` on the source position, or accept duplicates in metrics.
+- **Tests:** an issue and a dead letter both land in `ingest_issues` with the right `outcome` and reason; a replay doesn't change the counts (or the chosen behaviour holds); batch counters add up.
+- **Demo:** count findings by `outcome`, stage and reason. The three `DEMO-*` dead letters from Task 2 appear as `rejected`. The planted schema-breaking record appears as `accepted` with `schema_invalid`.
 
 ### Task 5: Identity, as schema v2
 - **Objective:** answer "which records describe CVE-X, and how authoritative is each?" while evolving the schema safely.
@@ -221,18 +236,18 @@ Every task ends with ruff, pyrefly and pytest passing, README (concepts covered)
 ## Documented gaps (README and AGENTS.md)
 - No per-record history, so we can't yet reproduce past decisions. We'll revisit.
 - GRADLE's rank and DTLA vs DTSA are unconfirmed. These are questions for the Cloudsmith team.
-- Schema files are vendored for the versions the PyPI feed declares only. Check the `schema_version` values in the Maven and Debian feeds before Task 9 and add any missing files.
+- A new OSV schema release needs a new vendored directory by hand. Until then, records declaring it get an `unknown_schema_version` issue and are checked against the newest schema we hold.
 - Data-quality findings from a measurement pass over the PyPI feed, not yet handled (matching is later work):
   - MAL records carry no severity (12,156 of 12,182), so a blocked pull's severity must come from policy.
   - 157 records have `affected` entries for other ecosystems alongside PyPI ones. Matching must filter on `package.ecosystem`.
   - Range shapes vary: `fixed`, `last_affected` only (1,490), no end at all (6,595, mostly MAL), `versions` list with no ranges (5,857), and `GIT` ranges (1,545) that can't match a PyPI version.
   - 11 PYSEC records have neither ranges nor versions, and `PYSEC-2024-258` has `introduced == fixed`.
+- Dead letters aren't re-driven: they're data-quality failures, not retries. Until Task 4b they live only in Kafka (30 days). After it, their original bytes still live only in Kafka.
 - Affected entries for ecosystems without a job (Maven, NuGet and others) are counted but not stored until that job exists.
 - A process killed mid-run leaves its `IngestRun` marked `running`.
-- To verify later: ClickHouse reading Avro directly via the registry.
 
 ## Later this week (not this plan)
-PEP 440 matching, primary-record selection (Cloudsmith priority, then the alphabetically lowest ID, from records that apply to the package), a DRF pull endpoint returning a 403 with the group key, primary record, source, severity and references, then Rego/OPA policy, then a ClickHouse sink.
+PEP 440 matching, primary-record selection (Cloudsmith priority, then the alphabetically lowest ID, from records that apply to the package), a DRF pull endpoint returning a 403 with the group key, primary record, source, severity and references, then Rego/OPA policy.
 
 ## Boy Scout suggestions
 - Bound the existing lower-only pins in `pyproject.toml` in Task 1 (agreed as part of Task 1).
