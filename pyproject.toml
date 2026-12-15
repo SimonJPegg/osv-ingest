@@ -18,6 +18,7 @@ dependencies = [
     "gunicorn>=27.0.1,<28",
     "jsonschema>=4.26.0,<5",
     "loguru>=0.7.3,<0.8",
+    "packaging>=26.3,<27",
     "psycopg[binary]>=3.3.10,<4",
     "pydantic>=2.14.4,<3",
     "redis>=8.2.0,<9",
