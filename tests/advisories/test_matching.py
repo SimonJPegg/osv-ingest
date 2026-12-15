@@ -203,3 +203,59 @@ def test_an_invalid_requested_version_is_a_specific_error(text: str) -> None:
     """Bad input is the caller's mistake, so the API can answer 400."""
     with pytest.raises(InvalidVersionError):
         matching_entries([], "django", text)
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.5", True),
+        ("99.0", True),
+        ("1!0.5", True),
+        ("1!1.0", False),
+        ("2!0.1", False),
+    ],
+)
+def test_epochs_order_above_every_epochless_version(
+    version: str, expected: bool
+) -> None:
+    """1!1.0 is newer than 99.0, so a fix at 1!1.0 leaves all of epoch 0 affected."""
+    package = ranged(introduced("0"), fixed("1!1.0"))
+    assert hits(package, version) is expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.5", True),
+        ("1.0", True),
+        ("1.0.post1", False),
+        ("1.5", False),
+        ("2.0", False),
+    ],
+)
+def test_last_affected_and_limit_together_end_at_the_earlier_bound(
+    version: str, expected: bool
+) -> None:
+    """The first bound reached ends the span, so the later limit changes nothing."""
+    package = ranged(introduced("0"), last_affected("1.0"), limit("2.0"))
+    assert hits(package, version) is expected
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [introduced("1.0"), fixed("1.0a1")],
+        [introduced("1.0.post1"), fixed("1.0")],
+    ],
+)
+def test_a_fix_older_than_its_introduction_leaves_the_range_open(
+    events: list[RangeEvent],
+) -> None:
+    """Malformed order: sorted by version the fix comes first and ends nothing.
+
+    Every version from the introduction upward is reported. That errs towards
+    flagging a package, not towards calling it clear.
+    """
+    package = ranged(*events)
+    assert hits(package, "0.5") is False
+    assert hits(package, "99.0") is True

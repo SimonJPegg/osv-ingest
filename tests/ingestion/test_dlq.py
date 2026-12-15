@@ -6,6 +6,7 @@ from confluent_kafka import Message
 from ingestion.dlq import dead_letter, dead_letter_key
 from ingestion.exceptions import MissingMessagePositionError
 from osv_pipeline.exceptions import RecordParseError
+from tests.ingestion.codecs import read_dead_letter, write_dead_letter
 
 
 def failed_parse() -> RecordParseError:
@@ -54,3 +55,38 @@ def test_a_message_without_a_position_cannot_be_dead_lettered() -> None:
     """Consumed messages always have one; a missing one is a bug, not a record."""
     with pytest.raises(MissingMessagePositionError):
         dead_letter(Message(value=b"x"), RecordParseError(), stage="s", ecosystem=None)
+
+
+def surrogate_failure() -> RecordParseError:
+    """An error whose message and cause both carry a lone surrogate."""
+    error = RecordParseError()
+    error.__cause__ = ValueError("bad \ud800 value")
+    return error
+
+
+def test_text_avro_cannot_encode_is_replaced_so_the_letter_always_encodes() -> None:
+    """A lone surrogate in a field would otherwise fail the encode on every replay."""
+    message = Message(topic="t", partition=0, offset=0, key=b"X", value=b"v")
+
+    letter = dead_letter(
+        message,
+        surrogate_failure(),
+        stage="s",
+        ecosystem="PyPI",
+        osv_id="GHSA-\udc80",
+    )
+
+    assert letter.error_detail == "ValueError: bad ? value"
+    assert letter.osv_id == "GHSA-?"
+    assert read_dead_letter(write_dead_letter(letter)) == letter
+
+
+def test_ordinary_text_is_left_exactly_as_it_was() -> None:
+    """Only unencodable characters change; accents and symbols pass through."""
+    error = RecordParseError()
+    error.__cause__ = ValueError("caf\u00e9 \u2713")
+    message = Message(topic="t", partition=0, offset=0, key=b"X", value=b"v")
+
+    letter = dead_letter(message, error, stage="s", ecosystem=None)
+
+    assert letter.error_detail == "ValueError: caf\u00e9 \u2713"

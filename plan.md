@@ -21,6 +21,7 @@ The end goal: hit an endpoint and see a package blocked by a CVE or MAL record, 
   - Pydantic is the in-code model, and tests keep it and the `.avsc` in sync.
 - **Processor.** Pure Python with no database. It parses each record, validates it against the OSV schema, and emits the top-level fields plus the original JSON. Each processor stamps its own integer `processor_version`. Identity (grouping and authority) is not computed here: it is a read-side concern (below).
   - **Schema validation.** Each record is validated against the official OSV JSON Schema for its declared `schema_version` (1.0.0 if absent), as the OSV data-quality guidance expects. A failure is an `osv.issues` row with reason `schema_invalid` and the JSON path, and the record still goes through: the feed mixes schema versions and the schema forbids unknown properties, so rejecting would drop real advisories. A version we have no schema for gives `unknown_schema_version` and is validated against the newest older schema we have. A record without a readable `id` and `modified` is still dead-lettered.
+  - **Ecosystem checks.** A `ProcessorSpec` can carry extra checks whose findings also become issues. The PyPI processor flags package names that aren't PEP 503 normalised (`non_normalised_package_name`), because the read side matches stored names exactly.
 - **Sink.**
   - Each ecosystem's view of an advisory gets an `AdvisorySource` row (advisory, ecosystem, `modified`, `processor_version`). Advisory-level fields come from the newest `modified` seen across ecosystems.
   - Withdrawn records are kept. A message the sink can't decode or write is dead-lettered.
@@ -313,7 +314,7 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
   - Range shapes vary: `fixed`, `last_affected` only (1,490), no end at all (6,595, mostly MAL), `versions` list with no ranges (5,857), and `GIT` ranges (1,545) that can't match a PyPI version.
   - 11 PYSEC records have neither ranges nor versions, and `PYSEC-2024-258` has `introduced == fixed`.
 - Version matching skips what it can't evaluate. 53 of 53,958 PyPI range events (0.1%) and 2,870 of 1.48 million listed versions (0.2%) aren't PEP 440. A range with an unreadable event never matches, which fails open for those ranges.
-- The candidate query assumes stored package names are PEP 503 normalised (0 of 32,480 PyPI entries aren't). A non-normalised stored name would be missed, which fails open.
+- The candidate query assumes stored package names are PEP 503 normalised (0 of 32,480 PyPI entries aren't). A non-normalised stored name would be missed, which fails open. The PyPI processor now raises a `non_normalised_package_name` issue for any such record, so it shows up in ClickHouse. It checks records as they pass through, so existing records are only checked when the raw topic is replayed (a direct scan found 0 of 27,281).
 - The API has no authentication, no pagination and no throttling. The package endpoint returns every vulnerability at once (96 groups for django 4.2.0, about 200 KB for django 3.0.6, mostly `versions` lists).
 - The ID lookup lists only PyPI packages. Entries for other ecosystems inside a record are dropped.
 - `IngestionIssue`'s primary key is a lie: `kafka_offset` isn't unique across partitions and topics. Nothing may look a row up by pk, and the admin has no detail pages.

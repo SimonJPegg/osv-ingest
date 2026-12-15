@@ -1,8 +1,11 @@
+from collections.abc import Callable
+
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from osv_pipeline.exceptions import RecordIdMismatchError, RecordParseError
 from osv_pipeline.messages import ProcessedAdvisory, RawRecord
 from osv_pipeline.schema import OsvRecord
+from osv_pipeline.schema_validation import SchemaFinding
 
 
 class ProcessorSpec(BaseModel):
@@ -12,6 +15,8 @@ class ProcessorSpec(BaseModel):
 
     ecosystem: str
     version: int
+    # Ecosystem-specific data-quality checks; their findings become issues.
+    checks: tuple[Callable[[str], tuple[SchemaFinding, ...]], ...] = ()
 
 
 def parse_record(payload: str) -> OsvRecord:

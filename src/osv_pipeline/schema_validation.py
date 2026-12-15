@@ -9,7 +9,7 @@ from osv_pipeline.exceptions import NoOsvSchemasError, RecordParseError
 
 
 class SchemaFinding(BaseModel):
-    """One data-quality caveat from checking a record against the OSV schema."""
+    """One data-quality caveat found while checking a record; it never rejects it."""
 
     model_config = ConfigDict(frozen=True)
 

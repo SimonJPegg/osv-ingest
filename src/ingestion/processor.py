@@ -56,14 +56,22 @@ def processor_stage(spec: ProcessorSpec) -> str:
     return f"{spec.ecosystem.lower()}-processor"
 
 
+def _findings(
+    raw: RawRecord, codecs: ProcessorCodecs, spec: ProcessorSpec
+) -> tuple[SchemaFinding, ...]:
+    """Schema findings first, then this ecosystem's own checks, in a fixed order."""
+    own = (finding for check in spec.checks for finding in check(raw.payload))
+    return (*codecs.check_schema(raw.payload), *own)
+
+
 def _issues(
     raw: RawRecord, codecs: ProcessorCodecs, spec: ProcessorSpec
 ) -> tuple[Outbound, ...]:
-    """One osv.issues message per schema finding on a record that went through."""
+    """One osv.issues message per finding on a record that went through."""
     stage = processor_stage(spec)
     return tuple(
         to_issues_topic(new_issue(finding, raw, stage=stage), codecs.write_issue)
-        for finding in codecs.check_schema(raw.payload)
+        for finding in _findings(raw, codecs, spec)
     )
 
 

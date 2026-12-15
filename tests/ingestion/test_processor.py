@@ -472,3 +472,53 @@ def test_an_issue_that_cannot_be_encoded_dead_letters_the_record() -> None:
         "MessageSerialisationError"
     ]
     assert outcome == BatchOutcome(consumed=1, processed=0, issues=0, dead_lettered=1)
+
+
+def named(name: str) -> str:
+    """The real Django advisory with every PyPI package name replaced."""
+    record = json.loads(django_payload())
+    for entry in record["affected"]:
+        entry["package"]["name"] = name
+    return json.dumps(record)
+
+
+def test_a_non_normalised_package_name_is_an_issue_and_the_record_goes_through() -> (
+    None
+):
+    """The read side matches names exactly, so a bad one is reported, not dropped."""
+    producer = FakeProducer()
+
+    outcome = drain(FakeConsumer(checked(named("Django"))), producer)
+
+    [issue] = issues(producer)
+    assert (issue.reason, issue.stage) == (
+        "non_normalised_package_name",
+        "pypi-processor",
+    )
+    assert issue.detail == "Django (expected django)"
+    assert len(producer.sent_to("osv.processed")) == 1
+    assert outcome == BatchOutcome(consumed=1, processed=1, issues=1, dead_lettered=0)
+
+
+def test_schema_findings_come_before_the_ecosystems_own_findings() -> None:
+    """A fixed order keeps one record's issues reproducible between runs."""
+    payload = json.dumps(json.loads(named("Django")) | {"bogus": 1})
+    producer = FakeProducer()
+
+    drain(
+        FakeConsumer(checked(payload)), producer, codecs(check_schema=real_validation())
+    )
+
+    assert [i.reason for i in issues(producer)] == [
+        "schema_invalid",
+        "non_normalised_package_name",
+    ]
+
+
+def test_a_normalised_name_adds_no_issue() -> None:
+    """The real Django advisory is already clean, so nothing extra is reported."""
+    producer = FakeProducer()
+
+    drain(FakeConsumer(checked(django_payload())), producer)
+
+    assert issues(producer) == []

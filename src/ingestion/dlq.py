@@ -15,6 +15,12 @@ def decoded_key(message: Message) -> str | None:
     return None if key is None else key.decode("utf-8", errors="replace")
 
 
+def _encodable(text: str | None) -> str | None:
+    """Text Avro can always encode: lone surrogates can't be UTF-8, so they become ?."""
+    # A dead letter that can't be encoded would crash the stage on every replay.
+    return None if text is None else text.encode("utf-8", "replace").decode("utf-8")
+
+
 def dead_letter(
     message: Message,
     error: Exception,
@@ -26,18 +32,19 @@ def dead_letter(
     """Capture a failed message verbatim, with what went wrong and where."""
     position = message_position(message)
     cause = error.__cause__
+    detail = None if cause is None else f"{type(cause).__name__}: {cause}"
     return DeadLetter(
         stage=stage,
         error_type=type(error).__name__,
-        error_message=str(error),
-        error_detail=None if cause is None else f"{type(cause).__name__}: {cause}",
+        error_message=_encodable(str(error)) or "",
+        error_detail=_encodable(detail),
         source_topic=position.topic,
         source_partition=position.partition,
         source_offset=position.offset,
         original_key=message.key(),
         original_value=message.value(),
         # Raw-topic keys are OSV IDs; stages with other keys pass the ID if known.
-        osv_id=osv_id or decoded_key(message),
+        osv_id=_encodable(osv_id or decoded_key(message)),
         ecosystem=ecosystem,
         failed_at=datetime.now(UTC),
     )
