@@ -68,6 +68,22 @@ docker compose exec clickhouse sh -c 'clickhouse-client --user "$CLICKHOUSE_USER
 #   SELECT * FROM kafka_errors;       -- messages it couldn't decode
 ```
 
+### Reset and reload
+
+Wipes every volume (Postgres, Kafka, ClickHouse) and rebuilds from the zip. The order matters, because producers can't register schemas and ClickHouse's Kafka tables need their topics to exist.
+
+```bash
+docker compose down -v
+docker compose up -d --wait postgres kafka schema-registry
+docker compose run --rm web python manage.py migrate
+docker compose run --rm web python manage.py ensure_topics
+docker compose up -d --build --wait            # clickhouse, web, processor, sink
+uv run --env-file .env python src/manage.py pypi_ingest --zip /tmp/pypi_all.zip
+docker compose run --rm web python manage.py createsuperuser   # the admin user is wiped too
+```
+
+The load publishes in about 3 seconds and the sink catches up in about 50. Expect 27,280 advisories, 27,280 sources, 647 withdrawn, 12,182 MAL, and no rows in `ingest_issues`. Schema IDs restart at 1.
+
 ### Looking inside Kafka
 
 ```bash
@@ -105,11 +121,12 @@ curl localhost:8081/config/osv.raw.pypi-value
 | `src/config/` | The Django *project*: settings, root URLs, health view, the database router, and the read-only admin mixin shared by both apps |
 | `src/advisories/` | Django app holding the data: `Advisory`, `AdvisorySource`, their admin, and `services.store_advisory()` (the upsert rule) |
 | `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor and sink loops, dead letters, issues, the OSV schema loader, commands |
+| `src/policies/` | Django app for Task 6. So far the OPA client (`opa.py`) and its errors; models and admin arrive in 6b |
 | `src/osv_pipeline/` | Plain Python, no Django, no I/O: message models, OSV parsing, `process()`, schema validation, one module per ecosystem |
 | `schemas/` | Avro contract files, one per message type and version. Never edit a released one. `schemas/osv/` holds the 25 released OSV JSON Schema versions |
 | `tests/` | pytest tests mirroring `src/`; `tests/integration/` needs the compose stack |
 | `Dockerfile` | Multi-stage build; gunicorn as a non-root user |
-| `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry`, `clickhouse` |
+| `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry`, `clickhouse`, `opa` (on its own internal network) |
 | `clickhouse/init.sql` | The ClickHouse tables and views. Run once on first start, create-if-missing only |
 | `plan.md` | The ingestion plan, task by task |
 
@@ -136,20 +153,28 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **CVEs aren't records here.** The PyPI feed has no `CVE-` records. CVEs appear only as aliases on GHSA, PYSEC and MAL records. That's why "a CVE was added later" means a record gained an alias, not that a new record arrived.
 - **Rank.** `advisories/identity.py` holds Cloudsmith's source ranking: MAL 1, GHSA 2, PYSEC/RUSTSEC/GO/NPM 3, OSV 4, DEBIAN-CVE/UBUNTU-CVE 5, CVE 6, the distro advisories 7, CGA/GSD 8. Lowest wins, and an unknown source ranks 9. Rank isn't in the Kafka message. It's our judgement, so it's computed when you ask, and changing it needs no replay.
 - **GIN index.** A normal index has one entry per row. A GIN (generalised inverted) index has one entry per *element* of an array or jsonb value, pointing at every row that holds it, like the index at the back of a book. That's what makes "which rows contain this alias" fast. On the 27,281-row table the lookup went from a sequential scan (269 ms) to a bitmap OR of three indexes (0.17 ms). Writes cost a little more, which suits a table that is read far more than it is written.
-- **Affected packages.** `advisories/affected.py` reads a record's `affected` list into frozen models: package name (PEP 503 normalised), PURL, exact `versions`, and ranges as ordered events (`introduced`, `fixed`, `last_affected`, `limit`). Only the asked-for ecosystem is kept, and `Debian:12` counts as `Debian`. It runs on the stored `raw` JSON at query time, so there are no extra tables yet. Over all 27,281 records it finds 32,480 PyPI entries (26,569 `ECOSYSTEM` ranges, 1,589 `GIT` ranges) and 21 with neither versions nor ranges. A wrongly shaped entry raises `MalformedAffectedError`, never a bare `AttributeError`.
+- **Affected packages.** `advisories/affected.py` reads a record's `affected` list into frozen models: package name (PEP 503 normalised), PURL, exact `versions`, and ranges as ordered events (`introduced`, `fixed`, `last_affected`, `limit`). Only the asked-for ecosystem is kept, and `Debian:12` counts as `Debian`. It runs on the stored `raw` JSON at query time, so there are no extra tables yet. Over all 27,280 records it finds 32,478 PyPI entries (26,567 `ECOSYSTEM` ranges, 1,593 `GIT` ranges) and 21 with neither versions nor ranges. A wrongly shaped entry raises `MalformedAffectedError`, never a bare `AttributeError`.
 - **Version matching.** `advisories/matching.py` answers "does this entry cover this version?" with PEP 440, through the `packaging` library. A version is affected if it is listed exactly (`1.0` equals `1.0.0`, `1.0.post1` is another release) or sits inside an `ECOSYSTEM` range. A range is a list of events sorted by version: `introduced` starts a span (inclusive), `fixed` and `limit` end it (exclusive), `last_affected` ends it (inclusive), and one range can hold several spans. `introduced == fixed` is an empty range, not an infinite one. `GIT` ranges never match, because a commit hash says nothing about a PyPI version. Pre-releases compare as the data states them: `2.2a1` is the first affected Django 2.2.
-- **Bad versions.** A version you ask about that isn't PEP 440 raises `InvalidVersionError`, which the API turns into a 400. The feed has some too: 2,870 of 1.48 million listed versions and 53 of 53,958 range events (for example `0.9-doduo` and `7.2.0-12.1`). A listed one is skipped, because no valid input can equal it. A range holding an unreadable event never matches. That fails open for those ranges, and it's a decision you can reverse.
+- **Bad versions.** A version you ask about that isn't PEP 440 raises `InvalidVersionError`, which the API turns into a 400. The feed has some too: 2,870 of 1.48 million listed versions and 53 of 53,954 range events (for example `0.9-doduo` and `7.2.0-12.1`). A listed one is skipped, because no valid input can equal it. A range holding an unreadable event never matches. That fails open for those ranges, and it's a decision you can reverse.
 - **Groups and the primary record.** Records about one vulnerability are grouped the way Cloudsmith does it (`advisories/identity.py: group_keys`): by CVE, else by GHSA, else by the record's own ID. A record naming several CVEs joins each CVE's group, and the groups aren't merged. Inside a group the primary record is the lowest rank, then the alphabetically lowest ID, taken only from records that apply to the package version. The displayed ID is the CVE when the group has one, and the primary record's ID otherwise. This is separate from the lookup in `lookup.py`, which answers "which records mention this ID" from the ID itself, its aliases and its upstream IDs.
 - **Package to vulnerabilities.** `advisories/packages.py: pypi_vulnerabilities(name, version)` is the whole read path: reject a bad version, normalise the name, find candidate records with one indexed query, keep the ones whose entries cover the version, then group and pick primaries. The candidate query is a `@>` containment test on `raw->'affected'`, served by a third GIN index with the `jsonb_path_ops` operator class (smaller and faster than the default, and containment is all we use). On the real table it went from a sequential scan (159 ms) to a bitmap index scan (5.4 ms). End to end, django 3.0.6 returns 25 groups in about 50 ms and 3.0.7 returns 23: `CVE-2020-13596` and `CVE-2020-13254` drop out because 3.0.7 is their fix. Withdrawn records are excluded, which is why `MAL-2026-21795` returns nothing.
-- **The API.** Two read-only endpoints under `/api/v1/`, open to anyone (no authentication, set explicitly in `REST_FRAMEWORK`). Open them in a browser for DRF's browsable page, or use `curl`.
-  - `GET /api/v1/packages/pypi/<name>/<version>/advisories/` returns the vulnerabilities affecting that version, one per group. Each has the primary record (source, rank, severity label and CVSS vectors, references, and the ranges that matched) and every other record in the group. A fixed version returns an empty list with a 200. A version that isn't PEP 440 is a 400.
-  - `GET /api/v1/advisories/<id>/` returns every record that goes by that ID (a CVE, GHSA, PYSEC or MAL ID), best first, the primary, and the distinct packages they affect. Withdrawn records are listed but never primary. An unknown ID is a 404.
+- **The API.** Two read-only lookup endpoints under `/api/v1/lookup/`, open to anyone (no authentication, set explicitly in `REST_FRAMEWORK`). Open them in a browser for DRF's browsable page, or use `curl`.
+  - `GET /api/v1/lookup/packages/pypi/<name>/<version>/` returns the vulnerabilities affecting that version, one per group. Each has the primary record (source, rank, severity label and CVSS vectors, references, and the ranges that matched) and every other record in the group. A fixed version returns an empty list with a 200. A version that isn't PEP 440 is a 400.
+  - `GET /api/v1/lookup/advisories/<id>/` returns every record that goes by that ID (a CVE, GHSA, PYSEC or MAL ID), best first, the primary, and the distinct packages they affect. Withdrawn records are listed but never primary. An unknown ID is a 404.
   - A stored record we can't read is a 500, never an empty answer. A security check that says "clear" because it couldn't read something is worse than one that fails.
   - Severity is whatever the record carries. GHSA has a label (`MODERATE`, not CVSS's `MEDIUM`) and usually CVSS vectors. PYSEC has vectors only. MAL has neither. We don't compute a CVSS score from a vector.
   - Serializers here only shape output. Each field is listed explicitly, so a new field in the domain model never leaks into the API by accident.
-  - Try it: `curl localhost:8000/api/v1/packages/pypi/django/3.0.6/advisories/` (rebuild first with `docker compose up -d --build web`).
+  - Try it: `curl localhost:8000/api/v1/lookup/packages/pypi/django/3.0.6/` (rebuild first with `docker compose up -d --build web`).
 - **PEP 503.** Python package names are case-insensitive and treat `-`, `_` and `.` as the same. `Zope.Interface` and `zope-interface` are one package. The `packaging` library's `canonicalize_name` does the work.
 - **System checks.** `manage.py migrate` runs Django's checks first, and pytest doesn't. A GIN index needs `django.contrib.postgres` in `INSTALLED_APPS`, and only `migrate` noticed. A test now runs the checks.
+
+### OPA (Task 6a)
+- **What OPA is.** A server that holds policies in memory. You `PUT` Rego text to `/v1/policies/<id>`, then `POST` an input document to `/v1/data/<package path>` and read the result. It keeps no state of its own: restart it and it's empty, so we reload it from Postgres before every check.
+- **Rego rule bodies.** A policy defines a `deny` set. Each member is a reason. An empty set means nothing is denied.
+- **Undefined is not false.** In Rego a rule whose conditions fail produces no value ("undefined"), not `false`. A *runtime error* inside a rule is also quietly undefined unless the query asks for `strict-builtin-errors=true`. Without it, a policy dividing by zero would read as "no denials". `OpaClient.deny` always asks for strict errors, and the error fails the check.
+- **Capabilities.** Rego can call `http.send`, so a policy author can make OPA send requests. OPA can restrict built-ins with a capabilities file, but only in `opa build`, `check` and `eval`, not in `opa run --server`. We checked: the server happily ran `http.send` against our `web` container. So OPA sits on an `internal: true` network shared only with `web`. It can't reach the internet, Postgres or Kafka, and Docker doesn't publish its port to the host. It can still call `web`. (If you later want the restriction enforced, `opa capabilities --current` prints a capabilities file you can edit, and `opa check --capabilities <file> <policy.rego>` refuses a policy that calls a removed built-in. Nothing in this project uses it.)
+- **Looking at OPA by hand.** There's no host port, so use `docker compose exec web python` with `urllib`. The integration test starts its own OPA container instead.
+- **Injected HTTP client.** `OpaClient` takes an `httpx.Client`, so unit tests pass one built on `httpx.MockTransport` (a function standing in for the network). Errors are explicit: unreachable or non-2xx is `OpaUnavailableError`, a 400 on install is `RegoCompileError` with line numbers, a 500 on a query is `OpaEvaluationError`.
 
 ### Kafka (what's changed since ZooKeeper days)
 - **KRaft.** No ZooKeeper since Kafka 4.0. Brokers elect a controller among themselves (Raft) and keep cluster metadata in an internal log. Our single container is both broker and controller.
@@ -187,7 +212,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Which schema.** The one the record declares. No `schema_version` means 1.0.0, which is what the OSV spec says. A version we don't hold is flagged `unknown_schema_version` and checked against the closest older one. All 25 released versions are vendored, 1.0.0 to 1.9.3.
 - **Dead letter or issue?** A `modified` of `"yesterday"` is a dead letter, because the processor can't read it. A `modified` ending `+00:00` instead of `Z` is an issue. The processor reads it fine and the schema objects.
 - **The same rule, one more output.** The processor writes `osv.processed`, `osv.issues` and `osv.dlq` in one flush, then commits. An issue that can't be encoded dead-letters the whole record, so nothing is half-sent.
-- **The schema reads the `id` too.** It only allows known prefixes. `DEMO-SCHEMA-1` is flagged for that as well as for its extra property.
+- **The schema reads the `id` too.** It only allows known prefixes, so a made-up ID such as `DEMO-SCHEMA-1` (the record planted for the Task 4 demo) is flagged for that as well as for any extra property.
 
 ### ClickHouse (Task 4b)
 - **State in Postgres, events in ClickHouse.** Advisories and the ingest cursor have to be right, and they change in place. That's Postgres. Issues and dead letters are append-only facts you count over time. That's ClickHouse, which is built to scan and aggregate them. `IngestRun` stays in Postgres because it holds the cursor.
@@ -224,9 +249,9 @@ curl localhost:8081/config/osv.raw.pypi-value
 - Sink batch counters (created, updated, unchanged, stale) are in the log lines only. There's no `sink_batches` table.
 - `clickhouse/init.sql` only creates. Changing a table means applying the SQL by hand, and there's no migration tool for ClickHouse.
 - Data-quality findings from the PyPI measurement are in `plan.md`'s gaps. MAL records have no severity, 157 records carry other ecosystems' entries, and range shapes vary.
-- The Task 4 demo planted `DEMO-SCHEMA-1`. It has an unknown property, so it has an issue, and it went through to Postgres as a real advisory (27,281 now). Delete it from `advisories_advisory` if it bothers you. It stays on the compacted topics.
-- The Task 2 demo planted three bad messages (`DEMO-BROKEN-1`, `DEMO-MISKEYED-1`, `DEMO-GARBAGE-1`) on `osv.raw.pypi`. Compaction keeps them, so a replay dead-letters them again.
 - Tombstones (a null value, Kafka's "delete this key") aren't treated specially. The processor would dead-letter one.
+- OPA runs on an isolated network, but a policy can still call `web` with `http.send`, and `opa.runtime()` works (its environment holds nothing secret). Capabilities can't be enforced on the server.
+- OPA has no healthcheck (distroless image). A down OPA shows as a 503 from the policy endpoints.
 - The processor has no healthcheck, so `docker compose ps` can't tell "running" from "stuck". Its lag is the signal for now.
 
 ## Status

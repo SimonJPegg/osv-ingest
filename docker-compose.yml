@@ -17,6 +17,9 @@ x-app: &app
 services:
   web:
     <<: *app
+    networks:
+      - default
+      - policy
     ports:
       - "8000:8000"
     depends_on:
@@ -100,6 +103,18 @@ services:
       timeout: 3s
       retries: 10
 
+  opa:
+    # Distroless: no shell, so no healthcheck. A down OPA shows up as a 503 from
+    # the policy endpoints instead.
+    image: openpolicyagent/opa:1.23.2
+    command:
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+    networks:
+      - policy
+    # No `ports:` internal network.
+
   kafka:
     image: apache/kafka:4.3.2
     environment:
@@ -158,3 +173,10 @@ volumes:
   postgres_data:
   kafka_data:
   clickhouse_data:
+
+networks:
+  # OPA's own network. `internal` means no route to the internet, and only `web`
+  # joins it, so a policy calling http.send can't reach Postgres, Kafka or the
+  # registry. (It can still reach `web`; see the README.)
+  policy:
+    internal: true

@@ -23,5 +23,5 @@ from config.health import healthz
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("healthz", healthz, name="healthz"),
-    path("api/v1/", include("advisories.urls")),
+    path("api/v1/lookup/", include("advisories.urls")),
 ]

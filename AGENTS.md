@@ -107,7 +107,7 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 - Measured before building: all 27,280 PyPI records are schema-valid under their declared version. Other findings (MAL has no severity, 157 records carry other ecosystems, four range shapes, 11 PYSEC with nothing to match) are in `plan.md` gaps, for Task 6 and matching.
 - Ecosystem checks: `ProcessorSpec.checks` (tuple of `Callable[[str], tuple[SchemaFinding, ...]]`), run after the schema check, same issue path. PyPI's `non_normalised_names` (in `ecosystems/pypi.py`) raises `non_normalised_package_name`. Issues don't change `osv.processed`, so no `processor_version` bump (the earlier note that one was needed was wrong). Rebuild `pypi-processor` for it to run live.
 - One `schema_invalid` issue per record (first error path and message, "(and N more)", capped at 300 chars). Version choice: declared, else closest older, else oldest; absent means 1.0.0 (OSV spec); garbage means newest.
-- Issue key is the OSV ID. `ingest_issue/v1` is registered on `osv.issues-value` by `ensure_topics` (schema id 9 here). `ProcessorCodecs` fields are `check_schema` and `write_issue`. No processor version bump, because `osv.processed` output didn't change.
+- Issue key is the OSV ID. `ingest_issue/v1` is registered on `osv.issues-value` by `ensure_topics` (schema id 3 on a fresh stack). `ProcessorCodecs` fields are `check_schema` and `write_issue`. No processor version bump, because `osv.processed` output didn't change.
 - Admin is read-only (`config/admin_mixins.py`): advisories rebuild from Kafka, and runs carry the cursor. whitenoise 6.12 with default (non-manifest) storage; `collectstatic` runs in the Dockerfile with dummy env on that one `RUN`.
 - `jsonschema` 4.26 runs at about 1,700 records/s, so a full PyPI replay takes about 16 s of validation on top of the processor's 5.
 - `settings.AVRO_SCHEMAS_DIR` now also locates `schemas/osv/`. The name is a small lie (Boy Scout candidate).
@@ -142,24 +142,34 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 - A non-editable field (`auto_now`) in an admin inline's `fields` must also be in `readonly_fields`, or the form build fails.
 - whitenoise warns when `STATIC_ROOT` doesn't exist. On the host nobody runs `collectstatic`, so pytest filters that warning.
 - Running `ruff format` rewraps lines, so a scripted string edit written against the old text can stop matching. Re-read the file first.
-- `DEMO-SCHEMA-1` (planted for the Task 4 demo) went through to Postgres. 27,281 advisories now. Compaction keeps it on the topics.
 
 ## Status
 
-Done: Tasks 1-4b. 27,281 advisories in Postgres (one is the `DEMO-SCHEMA-1` plant), rebuildable by truncating and rewinding `osv-postgres-sink`. 191 unit + 19 integration tests green. `ingest_issues` holds 4 rows (the Task 2 and Task 4 plants).
+Done: Tasks 1-4b. 27,280 advisories in Postgres (stack reset and reloaded from `/tmp/pypi_all.zip`, no demo plants), rebuildable by truncating and rewinding `osv-postgres-sink`. 389 unit tests green. `ingest_issues` is empty (the real feed raises no issues).
 
 Plan rewritten (see `plan.md`): Task 5 lookup API, 6 policies (OPA, Rego in the admin), 7 download and sync, 8 Celery plus the "CVE added later" demo, 9 metrics (Prometheus, Grafana), 10 docs. Identity and authority are read-side, computed at query time from `Advisory.raw`, not in the processor, so there is no processed schema v2 and no `unknown_prefix` issue. Ranks use Cloudsmith's table as written: 1-based (MAL=1), lowest wins, DTLA not DTSA, unknown=9, one global table, ties go to the lowest ID within an ecosystem. Grouping is key-set, one level deep. Debian and Maven deferred, no auth, no ADRs (the project is a how-to). Docs are updated per task in `docs/`.
 
 Task 5a done (uncommitted): `advisories/identity.py` (rank table, `source_prefix`, `group_keys`), `advisories/lookup.py` (`records_with_key`), GIN indexes on `raw->'aliases'` and `raw->'upstream'` (migration 0002, applied locally along with ingestion 0002), `django.contrib.postgres` in `INSTALLED_APPS`, a system-checks test. Task 5b done (uncommitted): `advisories/affected.py` (`affected_packages(raw, ecosystem)`, frozen `AffectedPackage`/`AffectedRange`/`RangeEvent`, `normalise_name`), `advisories/exceptions.py` (`MalformedAffectedError`), `packaging>=26.3,<27` added. Task 5c done (uncommitted): `advisories/matching.py` (`parse_version`, `package_affected`, `matching_entries`, frozen `ParsedEvent`), `InvalidVersionError`. A range with an unreadable event never matches (fails open, 53 events); GIT ranges never match; events are sorted by version with introduced first at ties. Task 5d done (uncommitted): `group_keys` is now Cloudsmith's rule (CVEs, else GHSAs, else own ID), `advisories/selection.py` (`Finding`, `VulnerabilityGroup`, `group_findings`: primary = lowest rank then lowest ID, display ID = the CVE if the group is one), `advisories/packages.py` (`pypi_candidates`, `pypi_vulnerabilities(name, version)`), GIN `jsonb_path_ops` index on `raw->'affected'` (migration 0003, applied locally). Withdrawn records are excluded. Task 5e done (uncommitted): `advisories/details.py` (`severity_of`, `references_of`), `advisories/records.py` (`lookup_id`), DRF `serializers.py`, `views.py`, `urls.py`, `rest_framework` in `INSTALLED_APPS` with an explicit open `REST_FRAMEWORK` block, routes under `/api/v1/`. Errors: 404 unknown ID, 400 bad version, 500 (`UnreadableRecordError`) for a record we can't read. Task 5 is complete.
 
-Next: Task 6 (OPA, Rego policies in the admin, check endpoint). Offered and unanswered: a ClickHouse history sink on `osv.processed` (the fix for "no per-record history"), and a one-shot `init` compose service for `migrate`, `ensure_topics`.
+Task 6 design agreed; 6a done (see `plan.md` Task 6). Routes: `/api/v1/lookup/{advisories/<id>,packages/pypi/<name>/<version>}/` (renamed, live) and `/api/v1/policy/{packages/pypi/<name>/<version>,packages (POST batch),advisories/<id>}/` (6c). URL names are `lookup-advisory` and `lookup-package`. Policy input is built from domain objects, never from a serialised response (that would be circular). Admin stores the Rego body only and the system prepends `package policies.<name>`. Every check reconciles OPA with Postgres first (fail closed, 503 if OPA is down). OPA 1.23.2 on an `internal: true` compose network joined only by `web` (no host port, no healthcheck). `matched` in responses gets trimmed.
+
+Next: Task 6b (`policies` app: `Policy` model, admin, validation, `sync_policies`, seeds). Offered and unanswered: a ClickHouse history sink on `osv.processed` (the fix for "no per-record history"), and a one-shot `init` compose service for `migrate`, `ensure_topics`.
 
 Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; `django-celery-beat` unused (decide in Task 8); dead-letter bytes only in Kafka, no re-drive, no batch-counter table, no ClickHouse migration tool; tombstones not special-cased; processor and sink have no healthchecks; fresh stack needs `migrate` + `ensure_topics` before the services (no init service yet); a new OSV schema release needs a vendored directory by hand.
 
 ## Gotchas (Task 5)
 
 - pytest doesn't run Django's system checks, but `manage.py migrate` does: `GinIndex` needs `django.contrib.postgres` in `INSTALLED_APPS`. `tests/config/test_system_checks.py` runs them.
-- PyPI feed has no `CVE-` records (0 of 27,281). CVEs are aliases only.
+- PyPI feed has no `CVE-` records (0 of 27,280). CVEs are aliases only.
 - pyrefly rejects `**headers` unpacked into `APIClient.get` (it could fill `follow`). Pass `HTTP_ACCEPT=` by name.
 - ruff TRY003 flags an f-string built inside a `raise` call's arguments, even via a helper. Build the string before the `try`.
 - Avro can't encode a string holding a lone surrogate (`UnicodeEncodeError`, which our serializer turns into `MessageSerialisationError`). `dead_letter()` replaces them with `?` in `error_message`, `error_detail` and `osv_id`, because a dead letter that can't be encoded would crash the stage on every replay. No real input was found that reaches this, so it's hardening.
+
+## Decisions and gotchas (Task 6a)
+
+- `opa run --server` has no `--capabilities` flag (only `build`/`check`/`eval`), so restricting built-ins isn't possible server-side. Isolation instead: OPA on an `internal: true` network (`policy`) with `web`. A generated capabilities file was deleted: nothing loads it, and it looked like OPA did.
+- Docker doesn't publish ports from an internal network, so host tools can't reach OPA. Debug through `docker compose exec web python`. The client integration test starts its own throwaway OPA container (tag read from `docker-compose.yml`).
+- The `-debug` OPA image's busybox has no `wget`/`nc`, so no healthcheck.
+- OPA turns a runtime error in a rule (e.g. `1 / 0`) into *undefined* unless the query has `strict-builtin-errors=true`. `OpaClient.deny` always sends it. Undefined reads as "no denials", so without it a broken policy fails open.
+- OPA compile errors: PUT returns 400 with `errors[].location.row`. A missing policy queries as `{}`. Eval errors and conflicts are 500.
+- `policies` app has no `models.py`/`admin.py` yet (6b writes them) and isn't in `INSTALLED_APPS`. `web` image needs a rebuild for `httpx` before 6c.

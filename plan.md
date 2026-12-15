@@ -31,7 +31,7 @@ The end goal: hit an endpoint and see a package blocked by a CVE or MAL record, 
   - **Why read time.** Rank is our judgement, so changing it needs a code change and no replay. A new alias on an existing record changes the group the moment the sink stores it.
   - **Primary record.** For a package version, the primary record is the lowest-ranked record in the group that applies to it, excluding withdrawn records.
   - **Matching.** PyPI names are normalised (PEP 503). Versions are compared with PEP 440. Entries for other ecosystems inside a PyPI record are ignored, and `GIT` ranges can't match a PyPI version.
-- **Policies.** Rego policies live in Postgres, are edited in the admin, and are evaluated by OPA, a stateless service. A policy is a Rego package with a `deny` rule. A package check returns a verdict per policy and the reasons. OPA being unreachable is an error, never an allow. OPA runs with `http.send` disabled, since an admin writes the Rego.
+- **Policies.** Rego policies live in Postgres, are edited in the admin, and are evaluated by OPA, a stateless service. A policy is a Rego rule body with a `deny` set: the system adds the `package policies.<name>` line. A check returns a verdict per policy and the reasons. OPA is reconciled with Postgres before every check, and OPA being unreachable is an error, never an allow. OPA sits on an isolated compose network (no internet, no Postgres or Kafka), since an admin writes the Rego and the server can't restrict built-ins. Routes: `lookup/` for facts and `policy/` for verdicts.
 - **Metrics.** Prometheus scrapes the web app, the processor, the sink, Celery and a Kafka exporter. Grafana shows dashboards provisioned from files in the repo, and reads ClickHouse for issue counts. Key metrics: consumer lag per group, throughput, dead letters and issues by stage and reason, seconds since the last successful sync per ecosystem, and request rate, errors and latency percentiles per endpoint. Labels never carry OSV IDs. `IngestRun` stays in Postgres and the admin.
 - **Republish guard.** `--zip` only bootstraps an ecosystem with no baseline. A downloaded bulk load counts as a rebuild. Bulk and sync for one ecosystem never overlap, enforced by a Postgres advisory lock.
 - **Dead-letter queue (added in Task 2).** One `osv.dlq` topic for every stage. A dead letter carries the stage, error type, message and cause, source topic/partition/offset, the original key and value bytes verbatim, OSV ID and ecosystem when known, and the time. A message's offset is committed only once it is confirmed on its output topic or on `osv.dlq`. Per-record failures (undecodable bytes, bad JSON, id/key mismatch, unencodable output) are dead-lettered. Infrastructure failures (unconfirmed flush, broker errors, registry outages) are not, and crash the stage to be retried. Data-quality caveats on records that did go through stay on `osv.issues`.
@@ -81,7 +81,7 @@ flowchart LR
 
     subgraph read["Read side (planned)"]
         API["Lookup API<br/>package to advisories<br/>ID to packages"]
-        CHECK["Policy check endpoint"]
+        CHECK["Policy endpoints<br/>package, batch, advisory"]
         OPA{{OPA}}
     end
 
@@ -196,7 +196,7 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
   - There is no Postgres table for issues or dead letters. They go to ClickHouse in Task 4b.
 - **Tests:** a record with an extra property, and one whose `modified` ends `+00:00` instead of `Z`, each give a `schema_invalid` issue and still reach `osv.processed` (a `modified` the processor can't read at all is a dead letter, not an issue); a dead-lettered record gets no issue; an unconfirmed issue blocks the commit; an issue that can't be encoded dead-letters its record; each vendored schema validates a fixture for its version; a missing `schema_version` uses 1.0.0; an unknown version gives `unknown_schema_version`; the issue message round-trips through `ingest_issue/v1`.
 - **Demo:** browse advisories and runs in the admin. Plant a record that breaks the schema (an unknown property) and read its issue with the console consumer on `osv.issues`.
-- **As built:** `ProcessorCodecs` gained `check_schema` and `write_issue`, and `BatchOutcome` gained `issues`. `ingestion/issues.py` mirrors `dlq.py`. The processor's `osv.processed` output didn't change, so no version bump. The demo record `DEMO-SCHEMA-1` also reached Postgres.
+- **As built:** `ProcessorCodecs` gained `check_schema` and `write_issue`, and `BatchOutcome` gained `issues`. `ingestion/issues.py` mirrors `dlq.py`. The processor's `osv.processed` output didn't change, so no version bump. The demo record `DEMO-SCHEMA-1` also reached Postgres (removed by the later stack reset).
 
 ### Task 4b: ClickHouse for issues and dead letters (done)
 - **Objective:** one place to ask "what went wrong, where and how often", across issues and dead letters.
@@ -216,8 +216,8 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
 - **Objective:** send a package coordinate and get its advisories. Send an ID and get the packages it affects. Authority decides which record is primary.
 - **Guidance:**
   - Move the identity helpers into `advisories`: `source_prefix`, `priority_rank` (the table built inside the function, not a global) and `group_keys`. They were drafted in `osv_pipeline/identity.py` and are pure.
-  - **ID to packages.** `GET /api/v1/advisories/<id>/` returns the group (every record with that ID as its own ID or alias), each with prefix, rank, `modified`, withdrawn state and its PyPI affected packages, read from `raw`. The primary record is the lowest rank, then the lowest ID. Add a GIN index on the aliases so the lookup isn't a scan, and check it with `EXPLAIN`.
-  - **Package to advisories.** `GET /api/v1/packages/pypi/<name>/<version>/advisories/`. Normalise the name (PEP 503) and match PyPI `affected` entries. Match the version against `versions` (exact) and `ECOSYSTEM` and `SEMVER` ranges using `packaging` for PEP 440, handling `introduced`, `fixed`, `last_affected` and `limit`. Ignore `GIT` ranges and other ecosystems' entries. Drop withdrawn records. Group the matches and pick a primary per group. Return severity where the record has it (`database_specific.severity` for GHSA, CVSS vectors in `severity`), plus references. MAL has no severity, and the response says so.
+  - **ID to packages.** `GET /api/v1/lookup/advisories/<id>/` returns the group (every record with that ID as its own ID or alias), each with prefix, rank, `modified`, withdrawn state and its PyPI affected packages, read from `raw`. The primary record is the lowest rank, then the lowest ID. Add a GIN index on the aliases so the lookup isn't a scan, and check it with `EXPLAIN`.
+  - **Package to advisories.** `GET /api/v1/lookup/packages/pypi/<name>/<version>/`. Normalise the name (PEP 503) and match PyPI `affected` entries. Match the version against `versions` (exact) and `ECOSYSTEM` and `SEMVER` ranges using `packaging` for PEP 440, handling `introduced`, `fixed`, `last_affected` and `limit`. Ignore `GIT` ranges and other ecosystems' entries. Drop withdrawn records. Group the matches and pick a primary per group. Return severity where the record has it (`database_specific.severity` for GHSA, CVSS vectors in `severity`), plus references. MAL has no severity, and the response says so.
   - Pure functions do the matching and selection. DRF views stay thin. The browsable API is the web page.
   - Start with jsonb queries over `raw`. Build `AffectedPackage` tables only if the `EXPLAIN` output or the matching code shows they're needed, and record why in the docs.
   - Errors: an unknown ID is 404, a package with no matches is 200 with an empty list, an unparseable version is 400 (`InvalidVersionError`).
@@ -233,27 +233,82 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
   - `EXPLAIN` shows the alias lookup using the index.
 
 ### Task 6: Policies in Rego, managed in the admin
-- **Objective:** define Rego policies in the admin, and ask whether a package would be blocked and by which policy.
-- **Guidance:**
-  - Add a pinned `opa` compose service (`opa run --server`), reachable only on the compose network, with a capabilities file that removes `http.send`.
-  - New `policies` app. `Policy` has a unique name, a description, the Rego text, an enabled flag and `updated_at`. Its admin is the one editable admin in the project.
-  - Saving a policy pushes it to OPA (`PUT /v1/policies/<name>`). OPA's compile error comes back as a form validation error, so invalid Rego can't be saved. Disabling or deleting removes it from OPA. OPA keeps nothing across restarts, so a `sync_policies` command reloads every enabled policy from Postgres.
-  - Rego convention: package `policies.<name>`, a `deny` set of reason objects. The input is the package (ecosystem, name, version) plus the Task 5 result: each group's primary record, its rank, source, severity, references and withdrawn flag.
-  - `GET /api/v1/packages/pypi/<name>/<version>/check/` builds the input, asks OPA for each enabled policy's `deny`, and returns a dry-run verdict: `blocked`, then per policy the verdict and reasons, then the advisories behind them. It returns 200 either way. A later pull endpoint can turn the verdict into a 403.
-  - OPA unreachable is a 503 (`OpaUnavailableError`), never an allow. Explain fail-closed in the docs.
-  - Seed two policies in a data migration: block any MAL primary record, and block high or critical severity.
-- **Tests:**
-  - The input builder is pure and tested on its own.
-  - The OPA client with `httpx.MockTransport`: success, a compile error, a 5xx, a timeout.
-  - Save of invalid Rego is rejected. Disabling removes the policy. `sync_policies` is idempotent.
-  - Check endpoint with a fake OPA: blocked, allowed, two policies disagreeing, OPA down.
-  - Integration against the real OPA: the seeded policies block a MAL package, allow a clean one, and `http.send` is refused.
-- **Demo:** edit a policy in the admin, break it and read the compile error, fix it, and check a MAL package: blocked by `block-malware`. Disable the policy and the same check is allowed.
+- **Objective:** define Rego policies in the admin, and see their effect on a package and on an advisory.
+- **Status:** design agreed, nothing built. Build order is 6a, 6b, 6c, 6d, stopping after each for the user.
+
+#### Routes
+`lookup/` returns facts and `policy/` returns verdicts about them. A lookup response never contains a policy section, and policy input is built from the same domain objects the lookup uses (`VulnerabilityGroup`, `IdLookup`), never from a serialised response. That keeps the data flow a straight line: lookup, input builder, OPA, verdicts.
+
+| Route | Meaning | Status |
+|---|---|---|
+| `GET /api/v1/lookup/advisories/<id>/` | Records for an ID and the packages they affect | Built (Task 5, renamed) |
+| `GET /api/v1/lookup/packages/pypi/<name>/<version>/` | Vulnerabilities affecting a package version | Built (Task 5, renamed) |
+| `GET /api/v1/policy/packages/pypi/<name>/<version>/` | Would this package be blocked, and by which policy. A dry run, always 200 | 6c |
+| `POST /api/v1/policy/packages/` | The same for a list (capped near 100), with a summary | 6c |
+| `GET /api/v1/policy/advisories/<id>/` | Which policies fire on this vulnerability, with reasons | 6c |
+
+URL names: `lookup-advisory`, `lookup-package`, then `policy-package`, `policy-packages`, `policy-advisory`.
+
+Optional, only if time allows, in this order:
+1. `?policy=<name>` on both GET routes, to try a disabled or draft policy under a scratch package before enabling it.
+2. A `policy_impact <name>` command that evaluates a policy over every advisory and prints counts by outcome, source and severity (about a minute, so a command and not an endpoint).
+
+#### Decisions (agreed)
+1. **Input schema.** The Rego input has the same schema as the package lookup (`package`, then `vulnerabilities[*]` with `primary` source, rank, severity and references, plus `records`). `matched` is trimmed to the ranges that hit, plus a listed version only when it was the hit. That also shrinks the lookup response (about 211 KB for django 3.0.6, mostly `versions` lists).
+2. **The admin stores only the rule body.** The system prepends `package policies.<name>`, so two policies can't merge or hijack a package path. A body with its own `package` line is rejected. Compile errors have their line numbers adjusted for the added header. The name is a slug (`^[a-z][a-z0-9_]*$`), because it becomes part of a Rego package path.
+3. **Reconcile before every check, so it fails closed.** OPA forgets everything on restart, and a missed push would otherwise read as "no denials". Each check lists OPA's policies and compares their text with what Postgres would generate for every enabled policy. It pushes any that differ or are missing, and deletes extras under `policies/`. OPA unreachable is a 503, never an allow.
+4. **OPA is network-isolated, because capabilities don't work on the server.** The plan was a capabilities file removing `http.send`, `opa.runtime` and `net.lookup_ip_addr`. In 6a that turned out to be unavailable: `opa run --server` has no `--capabilities` flag (only `build`, `check` and `eval` do), and an unrestricted server ran `http.send` against the `web` container. Instead OPA sits alone on an `internal: true` compose network that only `web` joins. It has no route to the internet, Postgres, Kafka or the registry, and it publishes no host port. What remains: a policy can still call `web`, and `opa.runtime()` works, but OPA's environment holds nothing secret. Documented as a gap. A capabilities file was generated and then deleted, because nothing could load it and it read as if OPA did. `opa check --capabilities` would enforce one if we ever bake the binary into the image. Rego v1 syntax is the default in OPA 1.x. Pinned image `openpolicyagent/opa:1.23.2`.
+5. **Two seeded policies, enabled by default:** `block_malware` (a primary record from MAL) and `block_severe` (GHSA label HIGH or CRITICAL). GHSA labels are LOW, MODERATE, HIGH and CRITICAL, so there is no MEDIUM. MAL records have no severity at all, which is why malware is its own policy.
+6. **No authentication.** Out of scope for the whole project. OPA is reachable only on the compose network plus localhost.
+7. **httpx moves up from Task 7 to 6a.** Task 7 reuses it.
+
+#### Rego conventions
+A policy body defines a `deny` set. Each member is a reason, free-form JSON, and the API returns it as given. The recommended keys are `vulnerability` (the display ID), `record` (the primary record ID) and `message`.
+
+```rego
+deny contains reason if {
+    some v in input.vulnerabilities
+    v.primary.source == "MAL"
+    reason := {"vulnerability": v.id, "record": v.primary.id, "message": "malicious package"}
+}
+```
+
+Evaluation is `POST /v1/data/policies/<name>/deny` with `{"input": …}`. An empty set, or an undefined result, means no denials. Rego can reference another policy's `deny`, and OPA rejects recursive references at compile time, which surfaces as a validation error on save.
+
+#### Shapes
+- **Input (package check):** `{"package": {"ecosystem": "PyPI", "name": "django", "version": "3.0.6"}, "vulnerabilities": [{"id": "CVE-2020-13596", "group": "CVE-2020-13596", "primary": {"id", "source", "rank", "modified", "summary", "severity": {"label", "vectors": [{"type", "score"}]}, "references": [{"type", "url"}], "matched": […trimmed…]}, "records": […]}]}`.
+- **Input (advisory check):** the same, with `"package": null`. There is no version to filter by, so each group's primary is chosen among all live records in the group and `matched` is empty. Policies that read `input.package` must handle `null`.
+- **Package verdict:** `{"package": {…}, "blocked": true, "policies": [{"name": "block_malware", "blocked": true, "reasons": […]}, {"name": "block_severe", "blocked": false, "reasons": []}]}`.
+- **Batch:** `{"results": [<package verdict> or {"package": {…}, "error": "…"}], "summary": {"total": 20, "blocked": 3, "errors": 1, "by_policy": {"block_malware": 2, "block_severe": 1}}}`. One bad item (an invalid version) is an `error` entry, not a 400 for the whole request.
+- **Advisory verdict:** `{"id": "CVE-2020-13596", "blocked": true, "policies": […same shape…], "vulnerabilities": ["CVE-2020-13596"]}`.
+- **Statuses:** 200 verdict, 400 invalid version or malformed body or a batch over the cap, 404 unknown advisory ID, 503 OPA unavailable, 500 a stored record we can't read (as in Task 5).
+
+#### Failure modes
+- **Save in the admin.** Validation compiles the body under a scratch package (`scratch.<name>`, installed as `scratch/<name>` and then deleted), because OPA has no dry run. OPA unreachable at save time is a validation error ("can't validate"), so nothing unvalidated is stored. The real install runs on commit. If that push fails, the admin shows a warning and the next check reconciles it.
+- **OPA restarts.** It's empty until the next check reconciles it. `sync_policies` does the same by hand.
+- **Policy that errors at evaluation.** Tested in 6a. By default OPA turns a runtime error inside a rule (such as dividing by zero) into *undefined*, which reads as "no denials", so a broken policy would allow everything. `OpaClient.deny` always sends `strict-builtin-errors=true`, which makes OPA return a 500 (`eval_builtin_error`). That 500, and a `eval_conflict_error` 500, become `OpaEvaluationError` and fail the whole check. A missing policy is also an empty `{}`, which is why reconcile runs first.
+- **Disabled or deleted policy.** Removed from OPA by the next reconcile.
+
+#### Build order
+- **6a (done).** Pinned `opa` compose service on an internal network, `httpx` pinned, and `policies/opa.py`: an injected-client `OpaClient` with put, delete, list and `deny`. Errors: `OpaUnavailableError`, `OpaEvaluationError`, `RegoCompileError` (carries `RegoError(message, row)`). No healthcheck: the plain image is distroless, and the `-debug` image's busybox has no `wget` or `nc`. The `policies` app exists (no models yet) and isn't in `INSTALLED_APPS` until 6b. Settings (`OPA_URL`, timeout) arrive with the wiring in 6b/6c.
+- **6b.** New `policies` app. `Policy` has a unique slug name, a description, the Rego body, an enabled flag and `updated_at`. Its admin is the one editable admin. Validation on save, install on commit, the `sync_policies` command, and a data migration for the two seeds.
+- **6c.** The input builder (pure), reconcile-then-evaluate, the three policy routes, trimming `matched`, and the 503 mapping.
+- **6d.** Docs, the demo, and the optional extras if there's time.
+
+#### Tests
+- The input builder is pure and tested on its own, including the null package.
+- The OPA client with `httpx.MockTransport`: success, a compile error, a 5xx, a timeout.
+- Save of invalid Rego is rejected, and so is a body containing a `package` line. Disabling removes the policy. `sync_policies` and reconcile are idempotent, and a policy missing from OPA is pushed before the check.
+- Policy endpoints with a fake OPA: blocked, allowed, two policies disagreeing, OPA down (503), a batch with a summary and one bad item, an advisory with a null package.
+- Integration against the real OPA: the seeded policies block a MAL package and allow a clean one. A throwaway container of the pinned image (random localhost port) tests the client in 6a. Network isolation is a compose property and is checked by hand, not in tests.
+
+#### Demo
+Edit a policy in the admin, break it and read the compile error, fix it. Check a MAL package: blocked by `block_malware`. Check `django` 3.0.6: blocked by `block_severe`, with the CVE and record in the reasons. Post a small requirements list and read the summary. Disable a policy and the same check is allowed. Stop OPA and get a 503. Show `http.send` to `postgres` failing from inside OPA.
 
 ### Task 7: Download and sync
 - **Objective:** no local files needed, and later runs fetch only what changed.
 - **Guidance:**
-  - Add `httpx` with explicit timeouts and an injected client.
+  - `httpx` is already a dependency (added in Task 6a for the OPA client). Use explicit timeouts and an injected client here too.
   - `pypi_ingest` with no `--zip` downloads `PyPI/all.zip` to a temp file. That's a rebuild.
   - `pypi_ingest --sync` reads `PyPI/modified_id.csv` with a pure `changed_since()` that stops on lines strictly older than the last successful run's `cursor_after`. It fetches each changed `<id>.json` and publishes it.
   - With no baseline it raises `NoBaselineError`. A failed single record becomes `fetch_error`, and a malformed line `feed_line_malformed`. A failed change-feed fetch fails the run.
@@ -313,8 +368,8 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
   - 157 records have `affected` entries for other ecosystems alongside PyPI ones. Matching filters on `package.ecosystem`.
   - Range shapes vary: `fixed`, `last_affected` only (1,490), no end at all (6,595, mostly MAL), `versions` list with no ranges (5,857), and `GIT` ranges (1,545) that can't match a PyPI version.
   - 11 PYSEC records have neither ranges nor versions, and `PYSEC-2024-258` has `introduced == fixed`.
-- Version matching skips what it can't evaluate. 53 of 53,958 PyPI range events (0.1%) and 2,870 of 1.48 million listed versions (0.2%) aren't PEP 440. A range with an unreadable event never matches, which fails open for those ranges.
-- The candidate query assumes stored package names are PEP 503 normalised (0 of 32,480 PyPI entries aren't). A non-normalised stored name would be missed, which fails open. The PyPI processor now raises a `non_normalised_package_name` issue for any such record, so it shows up in ClickHouse. It checks records as they pass through, so existing records are only checked when the raw topic is replayed (a direct scan found 0 of 27,281).
+- Version matching skips what it can't evaluate. 53 of 53,954 PyPI range events (0.1%) and 2,870 of 1.48 million listed versions (0.2%) aren't PEP 440. A range with an unreadable event never matches, which fails open for those ranges.
+- The candidate query assumes stored package names are PEP 503 normalised (0 of 32,478 PyPI entries aren't). A non-normalised stored name would be missed, which fails open. The PyPI processor now raises a `non_normalised_package_name` issue for any such record, so it shows up in ClickHouse. It checks records as they pass through, so existing records are only checked when the raw topic is replayed (a direct scan found 0 of 27,280).
 - The API has no authentication, no pagination and no throttling. The package endpoint returns every vulnerability at once (96 groups for django 4.2.0, about 200 KB for django 3.0.6, mostly `versions` lists).
 - The ID lookup lists only PyPI packages. Entries for other ecosystems inside a record are dropped.
 - `IngestionIssue`'s primary key is a lie: `kafka_offset` isn't unique across partitions and topics. Nothing may look a row up by pk, and the admin has no detail pages.

@@ -47,18 +47,20 @@ def get(url_name: str, *args: str, accept: str = "application/json") -> Any:
     return APIClient().get(reverse(url_name, args=args), HTTP_ACCEPT=accept)
 
 
-def test_the_routes_live_under_api_v1() -> None:
+def test_the_lookup_routes_live_under_api_v1_lookup() -> None:
     """Both URLs resolve by name, so a missing include fails here and not in prod."""
-    assert reverse("advisory-detail", args=["CVE-1"]) == "/api/v1/advisories/CVE-1/"
-    path = reverse("package-advisories", args=["django", "3.0.6"])
-    assert path == "/api/v1/packages/pypi/django/3.0.6/advisories/"
+    assert (
+        reverse("lookup-advisory", args=["CVE-1"]) == "/api/v1/lookup/advisories/CVE-1/"
+    )
+    path = reverse("lookup-package", args=["django", "3.0.6"])
+    assert path == "/api/v1/lookup/packages/pypi/django/3.0.6/"
 
 
 @pytest.mark.django_db
 def test_an_id_returns_its_records_and_packages() -> None:
     """Asking by CVE shows both records, the primary, and the package."""
     seed()
-    response = get("advisory-detail", "CVE-2020-1")
+    response = get("lookup-advisory", "CVE-2020-1")
     body = response.json()
     assert response.status_code == 200
     assert body["id"] == "CVE-2020-1"
@@ -73,7 +75,7 @@ def test_an_id_returns_its_records_and_packages() -> None:
 def test_a_record_carries_rank_severity_and_references() -> None:
     """The explanation data: source, rank, severity, and the links."""
     seed()
-    record = get("advisory-detail", "CVE-2020-1").json()["records"][0]
+    record = get("lookup-advisory", "CVE-2020-1").json()["records"][0]
     assert (record["source"], record["rank"]) == ("GHSA", 2)
     assert record["severity"]["label"] == "MODERATE"
     assert record["severity"]["vectors"][0]["type"] == "CVSS_V3"
@@ -87,7 +89,7 @@ def test_a_record_carries_rank_severity_and_references() -> None:
 @pytest.mark.django_db
 def test_an_unknown_id_is_404_with_json() -> None:
     """Not found is a JSON error, not an HTML page."""
-    response = get("advisory-detail", "CVE-0000-0")
+    response = get("lookup-advisory", "CVE-0000-0")
     assert response.status_code == 404
     assert response.json() == {"detail": "no record has this ID"}
 
@@ -96,7 +98,7 @@ def test_an_unknown_id_is_404_with_json() -> None:
 def test_an_affected_version_returns_the_group_with_its_primary() -> None:
     """3.0.6 is inside the range: one vulnerability, GHSA primary, both listed."""
     seed()
-    response = get("package-advisories", "Django", "3.0.6")
+    response = get("lookup-package", "Django", "3.0.6")
     body = response.json()
     assert response.status_code == 200
     assert body["package"] == {
@@ -115,7 +117,7 @@ def test_an_affected_version_returns_the_group_with_its_primary() -> None:
 def test_the_fixed_version_returns_an_empty_list() -> None:
     """No vulnerabilities is 200 with an empty list: the package is clear."""
     seed()
-    response = get("package-advisories", "django", "3.0.7")
+    response = get("lookup-package", "django", "3.0.7")
     assert response.status_code == 200
     assert response.json()["vulnerabilities"] == []
 
@@ -123,7 +125,7 @@ def test_the_fixed_version_returns_an_empty_list() -> None:
 @pytest.mark.django_db
 def test_an_invalid_version_is_400() -> None:
     """A version that isn't PEP 440 is the caller's mistake."""
-    response = get("package-advisories", "django", "latest")
+    response = get("lookup-package", "django", "latest")
     assert response.status_code == 400
     assert response.json() == {"detail": "version is not a valid PEP 440 version"}
 
@@ -143,7 +145,7 @@ def test_a_stored_record_we_cannot_read_is_500_not_an_all_clear() -> None:
             ]
         },
     )
-    response = get("package-advisories", "django", "3.0.6")
+    response = get("lookup-package", "django", "3.0.6")
     assert response.status_code == 500
     assert response.json() == {"detail": "a stored record could not be read"}
 
@@ -156,7 +158,7 @@ def test_an_unreadable_record_is_500_on_the_id_lookup_too() -> None:
         modified=datetime(2024, 1, 1, tzinfo=UTC),
         raw={"affected": ["not an object"]},
     )
-    assert get("advisory-detail", "GHSA-broken").status_code == 500
+    assert get("lookup-advisory", "GHSA-broken").status_code == 500
 
 
 @pytest.mark.django_db
@@ -165,7 +167,7 @@ def test_the_package_endpoint_is_one_query(django_assert_num_queries: Any) -> No
     for n in range(5):
         store(f"GHSA-{n}", [f"CVE-2020-{n}"])
     with django_assert_num_queries(1):
-        response = get("package-advisories", "django", "3.0.6")
+        response = get("lookup-package", "django", "3.0.6")
     assert len(response.json()["vulnerabilities"]) == 5
 
 
@@ -173,7 +175,7 @@ def test_the_package_endpoint_is_one_query(django_assert_num_queries: Any) -> No
 def test_the_browsable_api_renders_for_a_browser() -> None:
     """A browser gets an HTML page, which is the 'web page' for this task."""
     seed()
-    response = get("advisory-detail", "CVE-2020-1", accept="text/html")
+    response = get("lookup-advisory", "CVE-2020-1", accept="text/html")
     assert response.status_code == 200
     assert response["Content-Type"].startswith("text/html")
 
@@ -182,5 +184,5 @@ def test_the_browsable_api_renders_for_a_browser() -> None:
 def test_the_api_is_read_only() -> None:
     """POST is refused with 405."""
     seed()
-    response = APIClient().post(reverse("advisory-detail", args=["CVE-2020-1"]))
+    response = APIClient().post(reverse("lookup-advisory", args=["CVE-2020-1"]))
     assert response.status_code == 405

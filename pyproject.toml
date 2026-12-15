@@ -16,6 +16,7 @@ dependencies = [
     "django-clickhouse-backend>=2.0,<2.1",
     "djangorestframework>=3.18.3,<3.19",
     "gunicorn>=27.0.1,<28",
+    "httpx>=0.28.1,<0.29",
     "jsonschema>=4.26.0,<5",
     "loguru>=0.7.3,<0.8",
     "packaging>=26.3,<27",

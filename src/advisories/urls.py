@@ -6,11 +6,11 @@ urlpatterns = [
     path(
         "advisories/<str:osv_id>/",
         views.advisory_detail,
-        name="advisory-detail",
+        name="lookup-advisory",
     ),
     path(
-        "packages/pypi/<str:name>/<str:version>/advisories/",
+        "packages/pypi/<str:name>/<str:version>/",
         views.package_advisories,
-        name="package-advisories",
+        name="lookup-package",
     ),
 ]
