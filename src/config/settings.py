@@ -39,9 +39,21 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "django.contrib.postgres",
     "clickhouse_backend",
+    "rest_framework",
     "advisories",
     "ingestion",
 ]
+
+# The API is read-only and open: no authentication, by design for this project.
+# Saying so here makes it a visible decision and not just DRF's default.
+REST_FRAMEWORK = {
+    "DEFAULT_RENDERER_CLASSES": [
+        "rest_framework.renderers.JSONRenderer",
+        "rest_framework.renderers.BrowsableAPIRenderer",
+    ],
+    "DEFAULT_AUTHENTICATION_CLASSES": [],
+    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
+}
 
 # Kafka and Schema Registry. Required, like the database: fail at startup if unset.
 KAFKA_BOOTSTRAP_SERVERS = os.environ["KAFKA_BOOTSTRAP_SERVERS"]

@@ -131,7 +131,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **`close_old_connections()`.** Django normally tidies database connections at the end of each web request. A long-running loop has no requests, so the sink calls it before each batch, and a restarted Postgres means a reconnect rather than a crash.
 - **`jsonb`.** `raw` keeps the original record, so SQL can reach fields we haven't modelled yet: `raw @> '{"affected": [{"package": {"purl": "pkg:pypi/django"}}]}'` finds the 349 advisories naming Django.
 
-### Finding records by ID (Task 5, in progress)
+### Finding records by ID and package (Task 5)
 - **Keys.** A record answers to its own ID, its `aliases` and its `upstream` IDs. `related` is only a link. `advisories/lookup.py` returns every record whose keys include the one you ask for. It looks one level deep: a record that shares a CVE with a match, but never lists the ID you asked for, isn't followed. In the PyPI data that misses 87 of 18,053 alias pairs.
 - **CVEs aren't records here.** The PyPI feed has no `CVE-` records. CVEs appear only as aliases on GHSA, PYSEC and MAL records. That's why "a CVE was added later" means a record gained an alias, not that a new record arrived.
 - **Rank.** `advisories/identity.py` holds Cloudsmith's source ranking: MAL 1, GHSA 2, PYSEC/RUSTSEC/GO/NPM 3, OSV 4, DEBIAN-CVE/UBUNTU-CVE 5, CVE 6, the distro advisories 7, CGA/GSD 8. Lowest wins, and an unknown source ranks 9. Rank isn't in the Kafka message. It's our judgement, so it's computed when you ask, and changing it needs no replay.
@@ -141,6 +141,13 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Bad versions.** A version you ask about that isn't PEP 440 raises `InvalidVersionError`, which the API turns into a 400. The feed has some too: 2,870 of 1.48 million listed versions and 53 of 53,958 range events (for example `0.9-doduo` and `7.2.0-12.1`). A listed one is skipped, because no valid input can equal it. A range holding an unreadable event never matches. That fails open for those ranges, and it's a decision you can reverse.
 - **Groups and the primary record.** Records about one vulnerability are grouped the way Cloudsmith does it (`advisories/identity.py: group_keys`): by CVE, else by GHSA, else by the record's own ID. A record naming several CVEs joins each CVE's group, and the groups aren't merged. Inside a group the primary record is the lowest rank, then the alphabetically lowest ID, taken only from records that apply to the package version. The displayed ID is the CVE when the group has one, and the primary record's ID otherwise. This is separate from the lookup in `lookup.py`, which answers "which records mention this ID" from the ID itself, its aliases and its upstream IDs.
 - **Package to vulnerabilities.** `advisories/packages.py: pypi_vulnerabilities(name, version)` is the whole read path: reject a bad version, normalise the name, find candidate records with one indexed query, keep the ones whose entries cover the version, then group and pick primaries. The candidate query is a `@>` containment test on `raw->'affected'`, served by a third GIN index with the `jsonb_path_ops` operator class (smaller and faster than the default, and containment is all we use). On the real table it went from a sequential scan (159 ms) to a bitmap index scan (5.4 ms). End to end, django 3.0.6 returns 25 groups in about 50 ms and 3.0.7 returns 23: `CVE-2020-13596` and `CVE-2020-13254` drop out because 3.0.7 is their fix. Withdrawn records are excluded, which is why `MAL-2026-21795` returns nothing.
+- **The API.** Two read-only endpoints under `/api/v1/`, open to anyone (no authentication, set explicitly in `REST_FRAMEWORK`). Open them in a browser for DRF's browsable page, or use `curl`.
+  - `GET /api/v1/packages/pypi/<name>/<version>/advisories/` returns the vulnerabilities affecting that version, one per group. Each has the primary record (source, rank, severity label and CVSS vectors, references, and the ranges that matched) and every other record in the group. A fixed version returns an empty list with a 200. A version that isn't PEP 440 is a 400.
+  - `GET /api/v1/advisories/<id>/` returns every record that goes by that ID (a CVE, GHSA, PYSEC or MAL ID), best first, the primary, and the distinct packages they affect. Withdrawn records are listed but never primary. An unknown ID is a 404.
+  - A stored record we can't read is a 500, never an empty answer. A security check that says "clear" because it couldn't read something is worse than one that fails.
+  - Severity is whatever the record carries. GHSA has a label (`MODERATE`, not CVSS's `MEDIUM`) and usually CVSS vectors. PYSEC has vectors only. MAL has neither. We don't compute a CVSS score from a vector.
+  - Serializers here only shape output. Each field is listed explicitly, so a new field in the domain model never leaks into the API by accident.
+  - Try it: `curl localhost:8000/api/v1/packages/pypi/django/3.0.6/advisories/` (rebuild first with `docker compose up -d --build web`).
 - **PEP 503.** Python package names are case-insensitive and treat `-`, `_` and `.` as the same. `Zope.Interface` and `zope-interface` are one package. The `packaging` library's `canonicalize_name` does the work.
 - **System checks.** `manage.py migrate` runs Django's checks first, and pytest doesn't. A GIN index needs `django.contrib.postgres` in `INSTALLED_APPS`, and only `migrate` noticed. A test now runs the checks.
 
@@ -229,7 +236,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 3: Postgres sink: 27,280 advisories, rebuildable from Kafka
 - [x] Task 4: schema validation, issues on `osv.issues`, read-only admin
 - [x] Task 4b: ClickHouse reads `osv.issues` and `osv.dlq` into one `ingest_issues` table
-- [ ] Task 5: lookup API (package to advisories, ID to packages, authority at read time)
+- [x] Task 5: lookup API (package to advisories, ID to packages, authority at read time)
 - [ ] Task 6: policies in Rego, edited in the admin, applied by OPA
 - [ ] Task 7: download and incremental sync
 - [ ] Task 8: Celery schedule, and a record changing under us

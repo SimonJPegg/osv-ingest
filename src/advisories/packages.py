@@ -3,6 +3,7 @@ from collections.abc import Iterable, Iterator
 from django.db.models import QuerySet
 
 from advisories.affected import AffectedPackage, affected_packages, normalise_name
+from advisories.details import references_of, severity_of
 from advisories.identity import group_keys, priority_rank, source_prefix
 from advisories.matching import matching_entries, parse_version
 from advisories.models import Advisory
@@ -31,6 +32,8 @@ def _finding(advisory: Advisory, matched: tuple[AffectedPackage, ...]) -> Findin
         groups=group_keys(advisory.osv_id, aliases, upstream),
         modified=advisory.modified,
         summary=advisory.summary,
+        severity=severity_of(advisory.raw),
+        references=references_of(advisory.raw),
         matched=matched,
     )
 

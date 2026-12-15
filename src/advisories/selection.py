@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from advisories.affected import AffectedPackage
+from advisories.details import Reference, Severity
 from advisories.identity import source_prefix
 
 
@@ -18,6 +19,8 @@ class Finding(BaseModel):
     groups: tuple[str, ...]
     modified: AwareDatetime
     summary: str
+    severity: Severity
+    references: tuple[Reference, ...]
     matched: tuple[AffectedPackage, ...]
 
 

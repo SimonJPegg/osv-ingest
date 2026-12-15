@@ -13,3 +13,10 @@ class MalformedAffectedError(Exception):
 
     def __init__(self) -> None:
         super().__init__("record has a malformed affected entry")
+
+
+class RecordNotFoundError(Exception):
+    """No stored record has the ID that was asked for."""
+
+    def __init__(self) -> None:
+        super().__init__("no record has this ID")

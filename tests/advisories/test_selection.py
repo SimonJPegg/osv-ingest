@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 
+from advisories.details import Severity
 from advisories.identity import group_keys, priority_rank, source_prefix
 from advisories.selection import Finding, group_findings
 
@@ -14,6 +15,8 @@ def finding(osv_id: str, aliases: list[str] | None = None) -> Finding:
         groups=group_keys(osv_id, aliases or [], []),
         modified=datetime(2024, 1, 1, tzinfo=UTC),
         summary="",
+        severity=Severity(label=None, vectors=()),
+        references=(),
         matched=(),
     )
 

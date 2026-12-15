@@ -211,12 +211,12 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
 - **Admin tests:** a unit test checks the model's columns and nullability against `init.sql`, with no ClickHouse needed. Integration tests use pytest-django's throwaway `test_osv` database, create the real `ingest_issues` DDL in it, and check list, filter, search, no add, no change links, and a flat query count.
 - **As built:** image `clickhouse/clickhouse-server:26.11.20.21`, user `osv`, password from `.env`, HTTP on host port 8123. Consumer groups `osv-clickhouse-issues` and `osv-clickhouse-dlq`.
 
-### Task 5: Lookup API (identity and matching at read time)
+### Task 5: Lookup API (identity and matching at read time) (done)
 - **Objective:** send a package coordinate and get its advisories. Send an ID and get the packages it affects. Authority decides which record is primary.
 - **Guidance:**
   - Move the identity helpers into `advisories`: `source_prefix`, `priority_rank` (the table built inside the function, not a global) and `group_keys`. They were drafted in `osv_pipeline/identity.py` and are pure.
-  - **ID to packages.** `GET /api/advisories/<id>/` returns the group (every record with that ID as its own ID or alias), each with prefix, rank, `modified`, withdrawn state and its PyPI affected packages, read from `raw`. The primary record is the lowest rank, then the lowest ID. Add a GIN index on the aliases so the lookup isn't a scan, and check it with `EXPLAIN`.
-  - **Package to advisories.** `GET /api/packages/pypi/<name>/<version>/advisories/`. Normalise the name (PEP 503) and match PyPI `affected` entries. Match the version against `versions` (exact) and `ECOSYSTEM` and `SEMVER` ranges using `packaging` for PEP 440, handling `introduced`, `fixed`, `last_affected` and `limit`. Ignore `GIT` ranges and other ecosystems' entries. Drop withdrawn records. Group the matches and pick a primary per group. Return severity where the record has it (`database_specific.severity` for GHSA, CVSS vectors in `severity`), plus references. MAL has no severity, and the response says so.
+  - **ID to packages.** `GET /api/v1/advisories/<id>/` returns the group (every record with that ID as its own ID or alias), each with prefix, rank, `modified`, withdrawn state and its PyPI affected packages, read from `raw`. The primary record is the lowest rank, then the lowest ID. Add a GIN index on the aliases so the lookup isn't a scan, and check it with `EXPLAIN`.
+  - **Package to advisories.** `GET /api/v1/packages/pypi/<name>/<version>/advisories/`. Normalise the name (PEP 503) and match PyPI `affected` entries. Match the version against `versions` (exact) and `ECOSYSTEM` and `SEMVER` ranges using `packaging` for PEP 440, handling `introduced`, `fixed`, `last_affected` and `limit`. Ignore `GIT` ranges and other ecosystems' entries. Drop withdrawn records. Group the matches and pick a primary per group. Return severity where the record has it (`database_specific.severity` for GHSA, CVSS vectors in `severity`), plus references. MAL has no severity, and the response says so.
   - Pure functions do the matching and selection. DRF views stay thin. The browsable API is the web page.
   - Start with jsonb queries over `raw`. Build `AffectedPackage` tables only if the `EXPLAIN` output or the matching code shows they're needed, and record why in the docs.
   - Errors: an unknown ID is 404, a package with no matches is 200 with an empty list, an unparseable version is 400 (`InvalidVersionError`).
@@ -238,7 +238,7 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
   - New `policies` app. `Policy` has a unique name, a description, the Rego text, an enabled flag and `updated_at`. Its admin is the one editable admin in the project.
   - Saving a policy pushes it to OPA (`PUT /v1/policies/<name>`). OPA's compile error comes back as a form validation error, so invalid Rego can't be saved. Disabling or deleting removes it from OPA. OPA keeps nothing across restarts, so a `sync_policies` command reloads every enabled policy from Postgres.
   - Rego convention: package `policies.<name>`, a `deny` set of reason objects. The input is the package (ecosystem, name, version) plus the Task 5 result: each group's primary record, its rank, source, severity, references and withdrawn flag.
-  - `GET /api/packages/pypi/<name>/<version>/check/` builds the input, asks OPA for each enabled policy's `deny`, and returns a dry-run verdict: `blocked`, then per policy the verdict and reasons, then the advisories behind them. It returns 200 either way. A later pull endpoint can turn the verdict into a 403.
+  - `GET /api/v1/packages/pypi/<name>/<version>/check/` builds the input, asks OPA for each enabled policy's `deny`, and returns a dry-run verdict: `blocked`, then per policy the verdict and reasons, then the advisories behind them. It returns 200 either way. A later pull endpoint can turn the verdict into a 403.
   - OPA unreachable is a 503 (`OpaUnavailableError`), never an allow. Explain fail-closed in the docs.
   - Seed two policies in a data migration: block any MAL primary record, and block high or critical severity.
 - **Tests:**
@@ -314,6 +314,8 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
   - 11 PYSEC records have neither ranges nor versions, and `PYSEC-2024-258` has `introduced == fixed`.
 - Version matching skips what it can't evaluate. 53 of 53,958 PyPI range events (0.1%) and 2,870 of 1.48 million listed versions (0.2%) aren't PEP 440. A range with an unreadable event never matches, which fails open for those ranges.
 - The candidate query assumes stored package names are PEP 503 normalised (0 of 32,480 PyPI entries aren't). A non-normalised stored name would be missed, which fails open.
+- The API has no authentication, no pagination and no throttling. The package endpoint returns every vulnerability at once (96 groups for django 4.2.0, about 200 KB for django 3.0.6, mostly `versions` lists).
+- The ID lookup lists only PyPI packages. Entries for other ecosystems inside a record are dropped.
 - `IngestionIssue`'s primary key is a lie: `kafka_offset` isn't unique across partitions and topics. Nothing may look a row up by pk, and the admin has no detail pages.
 - Dead letters aren't re-driven: they're data-quality failures, not retries. Their original bytes live only in Kafka for 30 days.
 - A process killed mid-run leaves its `IngestRun` marked `running`.
