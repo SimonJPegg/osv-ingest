@@ -16,12 +16,15 @@ Ingest OSV feeds through Kafka. By the end of the week: hit an endpoint and have
 
 ```
 src/config/           # Django project; settings read env, fail loudly
+src/advisories/       # Django app: Advisory, AdvisorySource; services.store_advisory (upsert rule)
 src/ingestion/        # Django app: IngestRun, sources, publish, runs, provisioning, avro, kafka,
-                      #   loop (consume-until-stopped), processor, dlq, jobs (real wiring), commands
+                      #   loop (consume-until-stopped), processor, sink, dlq (dead_letter, to_dlq),
+                      #   shutdown (stop_on_signals), jobs (real wiring), commands
 src/osv_pipeline/     # pure Python, no Django/I/O: messages (RawRecord, ProcessedAdvisory, DeadLetter),
                       #   schema (OsvRecord), process(), ecosystems/<eco>.py (ProcessorSpec + version)
 schemas/<type>/vN.avsc  # Avro contract; copied to /app/schemas; settings.AVRO_SCHEMAS_DIR
 tests/                # mirrors src/; tests/ is a package (pythonpath ".") so helpers import
+tests/ingestion/codecs.py # real-Avro dead-letter codec + osv_fixture(); shared by stage tests
 tests/ingestion/fakes.py  # FakeProducer, FakeConsumer (serves from committed offsets, so
                           #   passing .committed to a new one simulates a restart); import explicitly
 tests/integration/    # @integration marker, deselected by default; needs compose stack
@@ -74,10 +77,26 @@ tests/integration/    # @integration marker, deselected by default; needs compos
 - JSON can't carry a dead letter's non-UTF-8 bytes; tests encode dead letters with fastavro and the real `.avsc`.
 - confluent `Message(...)` is constructible, so fakes return real `Message` objects.
 
+## Decisions (Task 3)
+
+- `advisories` app owns the data; `ingestion` depends on it, never the reverse. The upsert rule is a plain Django service (`advisories/services.py`), not in the sink.
+- Shared advisory fields are overwritten when the ecosystem's slice is created/updated **and** incoming `modified` ≥ advisory's (≥ so processor-version bumps apply). Text columns store "" for absent, not NULL. `raw` is jsonb (parsed payload).
+- Batch = one `atomic()`; each `store_advisory` is `@transaction.atomic` (a savepoint). `DataError`/`IntegrityError` dead-letter the message; other DB errors crash the stage.
+- Order: DB commit → flush dead letters → Kafka commit.
+- Sink group `osv-postgres-sink`, stage `postgres-sink`. Throughput about 550 msg/s, one row at a time.
+- Left for Task 9: redundant FK index on `advisorysource.advisory_id`.
+
+## Gotchas (Task 3)
+
+- Don't call `close_old_connections()` inside code that tests run: within pytest-django's transaction it closes the test connection. It lives in `jobs._with_fresh_connection`.
+- pyrefly has no Django plugin: declare FK `<name>_id: int` annotations on models where code reads them.
+- Real-COMMIT behaviour needs `@pytest.mark.django_db(transaction=True)`; the default wraps each test in a transaction, so inner `atomic()` blocks are savepoints.
+- `osv.processed` holds about 9,104 duplicate messages from a partition-2 replay until compaction runs; the sink treats them as `unchanged`.
+
 ## Status
 
-Done: Tasks 1 and 2. `pypi-processor` drained 27,280 raw records to `osv.processed` in about 5 s (55 batches, 0 dead letters from real data). Three planted demo records (`DEMO-*`) sit on `osv.raw.pypi` and their dead letters on `osv.dlq`. 93 unit + 5 integration tests green.
+Done: Tasks 1-3. 27,280 advisories and 27,280 sources in Postgres (647 withdrawn, 12,182 MAL), rebuildable by truncating and rewinding `osv-postgres-sink`. 113 unit + 5 integration tests green.
 
-Next: Task 3, the Postgres sink (reuse `loop.run_until_stopped` and `dlq.dead_letter`).
+Next: Task 4: sink `osv.dlq` into a `DeadLetter` table, `IngestIssue`, `SinkBatch`, admin for all of it, whitenoise; decide on a re-drive command.
 
-Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; admin unstyled until whitenoise (Task 4); `django-celery-beat` unused (decide in Task 8); dead letters only in Kafka until Task 4, no re-drive; tombstones not special-cased; processor has no healthcheck.
+Open items / gaps: no per-record history; GRADLE/DTSA ranks unconfirmed; `ensure_topics` doesn't reconcile existing topic config; killed runs stay `running`; admin unstyled until whitenoise (Task 4); `django-celery-beat` unused (decide in Task 8); dead letters only in Kafka until Task 4, no re-drive; tombstones not special-cased; processor and sink have no healthchecks; fresh stack needs `migrate` + `ensure_topics` before the services (no init service yet).

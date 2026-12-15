@@ -14,23 +14,26 @@ Ingests vulnerability data from [osv.dev](https://osv.dev) and gates package pul
 flowchart LR
     OSV[(OSV bucket)] --> PI[pypi_ingest] --> RAW[[osv.raw.pypi]]
     RAW --> PP[PyPI processor] --> PROC[[osv.processed]] --> S[Postgres sink]
-    PP -->|records it can't handle| DLQ[[osv.dlq]] --> S
+    S --> DB[(advisories tables)]
+    PP -->|records it can't handle| DLQ[[osv.dlq]]
+    S -->|rows it can't store| DLQ
 ```
 
-Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), then the `pypi-processor` service → `osv.processed`, with failures on `osv.dlq` (Task 2).
+Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), the `pypi-processor` service → `osv.processed` with failures on `osv.dlq` (Task 2), and the `postgres-sink` service → the `advisories` tables (Task 3). Nothing reads `osv.dlq` yet (Task 4).
 
 ## Running it
 
 ```bash
 cp .env.example .env            # then put real random values in the two secrets
-docker compose up -d --wait     # web, pypi-processor, postgres, kafka, schema-registry
+docker compose up -d --wait     # web, pypi-processor, postgres-sink, postgres, kafka, schema-registry
 docker compose run --rm web python manage.py migrate        # run once, not at container start
 docker compose run --rm web python manage.py ensure_topics  # topics + schemas; safe to repeat
 uv run --env-file .env python src/manage.py pypi_ingest --zip /tmp/pypi_all.zip
 docker compose logs -f pypi-processor   # one line per batch of up to 500
+docker compose logs -f postgres-sink    # created / updated / unchanged / stale per batch
 ```
 
-The processor runs all the time. `ensure_topics` must have run before it starts, because producers aren't allowed to register schemas. After changing code, `docker compose up -d --build pypi-processor`.
+The processor and the sink run all the time. `ensure_topics` must have run before it starts, because producers aren't allowed to register schemas. After changing code, `docker compose up -d --build pypi-processor postgres-sink`.
 
 `pypi_ingest --zip` bootstraps an ecosystem once. A second run is refused, because republishing an old export could overwrite newer data.
 
@@ -65,6 +68,12 @@ docker compose stop pypi-processor
 docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 \
   --group osv-processor-pypi --topic osv.raw.pypi --reset-offsets --to-earliest --execute
 docker compose start pypi-processor
+# rebuild the advisory tables from osv.processed (no OSV, no processor)
+docker compose stop postgres-sink
+docker compose exec postgres psql -U osv -d osv -c "TRUNCATE advisories_advisorysource, advisories_advisory"
+docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 \
+  --group osv-postgres-sink --topic osv.processed --reset-offsets --to-earliest --execute
+docker compose start postgres-sink
 # dead letters: the same avro console consumer, with --topic osv.dlq
 # registered schemas and compatibility
 curl localhost:8081/subjects
@@ -76,12 +85,13 @@ curl localhost:8081/config/osv.raw.pypi-value
 | Path | What it is |
 |---|---|
 | `src/config/` | The Django *project*: settings, root URLs, health view |
-| `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor loop, dead letters, commands |
+| `src/advisories/` | Django app holding the data: `Advisory`, `AdvisorySource`, and `services.store_advisory()` (the upsert rule) |
+| `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor and sink loops, dead letters, commands |
 | `src/osv_pipeline/` | Plain Python, no Django, no I/O: message models, OSV parsing, `process()`, one module per ecosystem |
 | `schemas/` | Avro contract files, one per message type and version. Never edit a released one |
 | `tests/` | pytest tests mirroring `src/`; `tests/integration/` needs the compose stack |
 | `Dockerfile` | Multi-stage build; gunicorn as a non-root user |
-| `docker-compose.yml` | `web`, `pypi-processor` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry` |
+| `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry` |
 | `plan.md` | The ingestion plan, task by task |
 
 ## Concepts so far
@@ -91,6 +101,16 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Migrations.** Models describe tables in Python, and a migration is the generated recipe for changing the database to match. `0001_initial.py` holds one `CreateModel`. Migrations run once, never at container start, or every starting container would race to apply them.
 - **Management commands.** `manage.py <name>` runs a file in `<app>/management/commands/`. Ours stay thin and call ordinary functions that tests can reach directly.
 - **Config from the environment.** `settings.py` reads secrets and addresses from env vars and fails at startup if one is missing.
+
+### Storing advisories (Task 3)
+- **Two tables.** `Advisory` holds one row per OSV ID. `AdvisorySource` holds one row per (advisory, ecosystem), with that ecosystem's `modified` and `processor_version`. The PyPI and (later) Maven jobs each update only their own source row.
+- **The upsert rule.** An incoming message that is newer than its ecosystem's row (by `modified`, then `processor_version`) is `updated`. An equal one is `unchanged`, which is what makes a replay a no-op. An older one is `stale` and ignored. The shared advisory fields come from the newest copy across ecosystems.
+- **`sqlmigrate`** prints the SQL a migration will run: `uv run --env-file .env python src/manage.py sqlmigrate advisories 0001`. It's the quickest way to see what Django has decided for you, such as the extra `_like` index for `LIKE 'prefix%'` searches and `DEFERRABLE` foreign keys.
+- **Transactions and savepoints.** Each batch is one transaction (`transaction.atomic()`), with one COMMIT for 500 messages. Each message is a nested `atomic`, which Postgres runs as a *savepoint*: a row the database rejects (for example a value too long for its column) rolls back alone and is dead-lettered, and the rest of the batch still commits.
+- **`select_for_update()`** locks the rows it reads until the transaction ends, so two sink instances can't race on the same advisory.
+- **Commit order: database, then Kafka.** A crash in between replays the batch, and every message comes back `unchanged`. Task 3's first run showed this for real: 36,384 messages (27,280 records plus 9,104 duplicates from an earlier replay) gave 27,280 created and 9,104 unchanged.
+- **`close_old_connections()`.** Django normally tidies database connections at the end of each web request. A long-running loop has no requests, so the sink calls it before each batch, and a restarted Postgres means a reconnect rather than a crash.
+- **`jsonb`.** `raw` keeps the original record, so SQL can reach fields we haven't modelled yet: `raw @> '{"affected": [{"package": {"purl": "pkg:pypi/django"}}]}'` finds the 349 advisories naming Django.
 
 ### Kafka (what's changed since ZooKeeper days)
 - **KRaft.** No ZooKeeper since Kafka 4.0. Brokers elect a controller among themselves (Raft) and keep cluster metadata in an internal log. Our single container is both broker and controller.
@@ -134,5 +154,6 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Django + Postgres in compose; ruff, pyrefly, pytest-django configured
 - [x] Task 1: Kafka + Schema Registry, raw PyPI ingest from a local zip
 - [x] Task 2: PyPI processor → `osv.processed`, dead letters → `osv.dlq`
-- [ ] Task 3: Postgres sink
-- [ ] Tasks 4–9: dead letters and issues in the admin, identity, affected packages, sync, Celery, Debian
+- [x] Task 3: Postgres sink: 27,280 advisories, rebuildable from Kafka
+- [ ] Task 4: dead letters, issues and runs in the admin
+- [ ] Tasks 5–9: identity, affected packages, sync, Celery, Debian

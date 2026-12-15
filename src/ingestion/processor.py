@@ -1,11 +1,11 @@
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 
-from confluent_kafka import KafkaException, Message
+from confluent_kafka import Message
 from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
-from ingestion.dlq import dead_letter, dead_letter_key
+from ingestion.dlq import dead_letter, to_dlq
 from ingestion.exceptions import (
     MessageDeserialisationError,
     MessageSerialisationError,
@@ -15,8 +15,8 @@ from ingestion.kafka import (
     ConsumerLike,
     ProducerLike,
     dlq_topic,
-    message_position,
     processed_topic,
+    raise_on_error,
 )
 from ingestion.publish import Outbound, send_and_flush
 from osv_pipeline.exceptions import RecordIdMismatchError, RecordParseError
@@ -44,13 +44,6 @@ class BatchOutcome(BaseModel):
     dead_lettered: int
 
 
-def _raise_on_error(messages: Sequence[Message]) -> None:
-    """A message carrying a broker error (e.g. lost access) is fatal for the stage."""
-    for message in messages:
-        if (error := message.error()) is not None:
-            raise KafkaException(error)
-
-
 def processor_stage(spec: ProcessorSpec) -> str:
     """Stage name recorded on dead letters, e.g. pypi-processor."""
     return f"{spec.ecosystem.lower()}-processor"
@@ -71,22 +64,11 @@ def _processed(
 def _dead_lettered(
     message: Message, error: Exception, codecs: ProcessorCodecs, spec: ProcessorSpec
 ) -> Outbound:
-    """Encode a failed message for osv.dlq; failing here crashes, never loses it."""
+    """Dead-letter a raw message this processor couldn't handle."""
     letter = dead_letter(
         message, error, stage=processor_stage(spec), ecosystem=spec.ecosystem
     )
-    logger.warning(
-        "dead-lettering {} at {}: {} ({})",
-        letter.osv_id,
-        message_position(message).label,
-        letter.error_message,
-        letter.error_detail,
-    )
-    return Outbound(
-        topic=dlq_topic(),
-        key=dead_letter_key(letter),
-        value=codecs.write_dead_letter(letter),
-    )
+    return to_dlq(letter, codecs.write_dead_letter)
 
 
 def route(
@@ -115,7 +97,7 @@ def process_batch(
     spec: ProcessorSpec,
 ) -> BatchOutcome:
     """Route, publish, flush, then commit. A crash before the commit replays it."""
-    _raise_on_error(messages)
+    raise_on_error(messages)
     outbound = [route(m, codecs=codecs, spec=spec) for m in messages]
     report = send_and_flush(outbound, producer=producer)
     # Commit only when every message is confirmed on osv.processed or osv.dlq.

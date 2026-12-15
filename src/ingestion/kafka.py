@@ -1,7 +1,14 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
-from confluent_kafka import Consumer, KafkaError, Message, Producer, TopicPartition
+from confluent_kafka import (
+    Consumer,
+    KafkaError,
+    KafkaException,
+    Message,
+    Producer,
+    TopicPartition,
+)
 from django.conf import settings
 from pydantic import BaseModel, ConfigDict
 
@@ -31,6 +38,13 @@ def message_position(message: Message) -> MessagePosition:
     if topic is None or partition is None or offset is None:
         raise MissingMessagePositionError()
     return MessagePosition(topic=topic, partition=partition, offset=offset)
+
+
+def raise_on_error(messages: Sequence[Message]) -> None:
+    """A message carrying a broker error (e.g. lost access) is fatal for the stage."""
+    for message in messages:
+        if (error := message.error()) is not None:
+            raise KafkaException(error)
 
 
 class ProducerLike(Protocol):

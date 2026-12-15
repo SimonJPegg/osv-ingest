@@ -40,6 +40,18 @@ services:
       schema-registry:
         condition: service_healthy
 
+  postgres-sink:
+    <<: *app
+    command: ["python", "manage.py", "postgres_sink"]
+    # Same shape as the processor: crash means restart, resume at the last commit.
+    restart: unless-stopped
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+
   postgres:
     image: postgres:17
     environment:

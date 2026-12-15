@@ -1,10 +1,6 @@
-import io
 import json
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
 
-import fastavro
 import pytest
 from confluent_kafka import KafkaError, KafkaException, Message
 from pydantic import ValidationError
@@ -21,6 +17,7 @@ from ingestion.processor import (
 )
 from osv_pipeline.ecosystems.pypi import pypi_spec
 from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
+from tests.ingestion.codecs import osv_fixture, read_dead_letter, write_dead_letter
 from tests.ingestion.fakes import FakeConsumer, FakeProducer, Produced, partition
 
 
@@ -39,25 +36,6 @@ def write_processed(advisory: ProcessedAdvisory) -> bytes:
     return f"processed:{advisory.osv_id}".encode()
 
 
-def dead_letter_schema() -> Any:
-    """The real contract, so dead-letter tests also exercise the .avsc."""
-    path = Path(__file__).parents[2] / "schemas" / "dead_letter" / "v1.avsc"
-    return fastavro.parse_schema(json.loads(path.read_text()))
-
-
-def write_dead_letter(letter: DeadLetter) -> bytes:
-    """Test codec: real Avro, because JSON can't carry non-UTF-8 original bytes."""
-    buffer = io.BytesIO()
-    fastavro.schemaless_writer(buffer, dead_letter_schema(), letter.model_dump())
-    return buffer.getvalue()
-
-
-def read_dead_letter(data: bytes) -> DeadLetter:
-    """Decode what write_dead_letter produced."""
-    decoded = fastavro.schemaless_reader(io.BytesIO(data), dead_letter_schema())
-    return DeadLetter.model_validate(decoded)
-
-
 def codecs() -> ProcessorCodecs:
     """The JSON test codecs in place of the registry-backed Avro ones."""
     return ProcessorCodecs(
@@ -69,8 +47,7 @@ def codecs() -> ProcessorCodecs:
 
 def django_payload() -> str:
     """A real record, so the happy path runs the real processor."""
-    path = Path(__file__).parents[1] / "fixtures" / "osv" / "GHSA-2m34-jcjv-45xf.json"
-    return path.read_text()
+    return osv_fixture("GHSA-2m34-jcjv-45xf")
 
 
 def raw_message(osv_id: str, payload: str, *, partition: int, offset: int) -> Message:
