@@ -1,4 +1,6 @@
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models
+from django.db.models.fields.json import KeyTransform
 
 
 class Advisory(models.Model):
@@ -20,6 +22,11 @@ class Advisory(models.Model):
 
     class Meta:
         verbose_name_plural = "advisories"
+        # "Which records name this ID?" uses these instead of a table scan.
+        indexes = [
+            GinIndex(KeyTransform("aliases", "raw"), name="advisory_aliases_gin"),
+            GinIndex(KeyTransform("upstream", "raw"), name="advisory_upstream_gin"),
+        ]
 
     def __str__(self) -> str:
         return self.osv_id

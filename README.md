@@ -131,6 +131,13 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **`close_old_connections()`.** Django normally tidies database connections at the end of each web request. A long-running loop has no requests, so the sink calls it before each batch, and a restarted Postgres means a reconnect rather than a crash.
 - **`jsonb`.** `raw` keeps the original record, so SQL can reach fields we haven't modelled yet: `raw @> '{"affected": [{"package": {"purl": "pkg:pypi/django"}}]}'` finds the 349 advisories naming Django.
 
+### Finding records by ID (Task 5, in progress)
+- **Keys.** A record answers to its own ID, its `aliases` and its `upstream` IDs. `related` is only a link. `advisories/lookup.py` returns every record whose keys include the one you ask for. It looks one level deep: a record that shares a CVE with a match, but never lists the ID you asked for, isn't followed. In the PyPI data that misses 87 of 18,053 alias pairs.
+- **CVEs aren't records here.** The PyPI feed has no `CVE-` records. CVEs appear only as aliases on GHSA, PYSEC and MAL records. That's why "a CVE was added later" means a record gained an alias, not that a new record arrived.
+- **Rank.** `advisories/identity.py` holds Cloudsmith's source ranking: MAL 1, GHSA 2, PYSEC/RUSTSEC/GO/NPM 3, OSV 4, DEBIAN-CVE/UBUNTU-CVE 5, CVE 6, the distro advisories 7, CGA/GSD 8. Lowest wins, and an unknown source ranks 9. Rank isn't in the Kafka message. It's our judgement, so it's computed when you ask, and changing it needs no replay.
+- **GIN index.** A normal index has one entry per row. A GIN (generalised inverted) index has one entry per *element* of an array or jsonb value, pointing at every row that holds it, like the index at the back of a book. That's what makes "which rows contain this alias" fast. On the 27,281-row table the lookup went from a sequential scan (269 ms) to a bitmap OR of three indexes (0.17 ms). Writes cost a little more, which suits a table that is read far more than it is written.
+- **System checks.** `manage.py migrate` runs Django's checks first, and pytest doesn't. A GIN index needs `django.contrib.postgres` in `INSTALLED_APPS`, and only `migrate` noticed. A test now runs the checks.
+
 ### Kafka (what's changed since ZooKeeper days)
 - **KRaft.** No ZooKeeper since Kafka 4.0. Brokers elect a controller among themselves (Raft) and keep cluster metadata in an internal log. Our single container is both broker and controller.
 - **Listeners and advertised addresses.** A client connects, then Kafka tells it which address to use from then on. Containers need `kafka:9092` and the host needs `localhost:9094`, so there's a listener for each.
@@ -216,4 +223,9 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 3: Postgres sink: 27,280 advisories, rebuildable from Kafka
 - [x] Task 4: schema validation, issues on `osv.issues`, read-only admin
 - [x] Task 4b: ClickHouse reads `osv.issues` and `osv.dlq` into one `ingest_issues` table
-- [ ] Tasks 5–9: identity, affected packages, sync, Celery, Debian
+- [ ] Task 5: lookup API (package to advisories, ID to packages, authority at read time)
+- [ ] Task 6: policies in Rego, edited in the admin, applied by OPA
+- [ ] Task 7: download and incremental sync
+- [ ] Task 8: Celery schedule, and a record changing under us
+- [ ] Task 9: metrics and dashboards (Prometheus, Grafana)
+- [ ] Task 10: docs

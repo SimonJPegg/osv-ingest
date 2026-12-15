@@ -1,35 +1,45 @@
-# Implementation Plan: OSV ingestion pipeline
+# Implementation Plan: OSV ingestion and policy checks
 
 ## Problem statement
-Ingest OSV advisories through Kafka, with one ingest job per ecosystem: PyPI now, Debian at the end of this plan, Maven and others later. Each job publishes exactly what OSV sent to its own raw topic. A processor for that ecosystem applies the shared logic plus its own rules and publishes to a single `osv.processed` topic. Sinks read only `osv.processed`. Postgres is the first sink, and ClickHouse comes later. Messages are Avro, with a Schema Registry enforcing safe evolution. This session covers ingestion only. The data must support this week's goal: hitting an endpoint and having a pull blocked by a CVE or MAL record, with an explanation of which record blocked it, its source and its severity.
+Ingest OSV advisories through Kafka, one ingest job per ecosystem. PyPI is the only ecosystem in this plan. Each job publishes exactly what OSV sent to its own raw topic. A processor applies the shared logic plus its own rules and publishes to a single `osv.processed` topic. Sinks read only `osv.processed`. Postgres is the first sink. Messages are Avro, with a Schema Registry enforcing safe evolution.
+
+On top of that data, the system answers four questions:
+
+1. Which advisories affect this package version, and which package versions does this ID affect?
+2. Would this package be blocked by policy, and which policy blocks it?
+3. Is the data fresh? Records change upstream (a CVE gets added to a GHSA later), so a schedule keeps them current.
+4. Is the system healthy? Lag, failures, freshness and response times are on a dashboard.
+
+The end goal: hit an endpoint and see a package blocked by a CVE or MAL record, with an explanation (record, source, severity). When the project is finished, the README and `docs/` read as a how-to for building this system.
 
 ## Requirements
 - **Per-ecosystem jobs.** `pypi_ingest` does a bulk bootstrap from a zip and an incremental sync from `modified_id.csv` plus `<id>.json`, publishing to `osv.raw.pypi`. Bulk is a management command run through compose. Sync runs on Celery beat every 5 minutes. The cursor lives in Postgres (`IngestRun`) and advances only when a run succeeds.
 - **Topics.** `osv.raw.<ecosystem>` and `osv.processed` are compacted. `osv.issues` (14 days) and `osv.dlq` (30 days) use time-based retention. ClickHouse keeps the permanent copy of both, as one `ingest_issues` table (Task 4b). 3 partitions and a single broker locally. Keys are plain strings: the OSV ID on raw topics, `<ecosystem>/<osv_id>` on `osv.processed`.
 - **Avro.**
   - The raw value is an envelope: OSV ID, ecosystem, `modified`, fetched time, source, and the original JSON as a string. The processed, issue and dead-letter values are fully modelled.
-  - `.avsc` files in the repo are the contract, and every past version is kept. Subjects use `BACKWARD_TRANSITIVE` compatibility, because compacted topics get replayed across all past versions. Every new field has a default. Open-ended values (reason codes, range types, link kinds, event kinds) are strings, never Avro enums.
+  - `.avsc` files in the repo are the contract, and every past version is kept. Subjects use `BACKWARD_TRANSITIVE` compatibility, because compacted topics get replayed across all past versions. Every new field has a default. Open-ended values (reason codes and the like) are strings, never Avro enums.
   - Pydantic is the in-code model, and tests keep it and the `.avsc` in sync.
-- **Processor.** Pure Python with no database. The shared logic computes:
-  - The source prefix, keeping `DEBIAN-CVE` and `UBUNTU-CVE` whole.
-  - The rank, from Cloudsmith's table: 1 MAL; 2 GHSA; 3 PYSEC/RUSTSEC/GO/NPM; 4 OSV; 5 DEBIAN-CVE/UBUNTU-CVE; 6 CVE; 7 DSA/DLA/DTSA/RHSA/RHBA/RHEA/USN/LSN; 8 CGA/GSD. DTSA is at 7 as the likely meaning of the doc's "DTLA". Unknown prefixes rank lowest and raise an issue.
-  - The group keys: every CVE from the ID, `aliases` and `upstream`; else GHSA; else the record's own ID. A multi-CVE record joins several groups.
-
-  - **Schema validation.** Each record is validated against the official OSV JSON Schema for its declared `schema_version` (1.0.0 if absent), as the OSV data-quality guidance expects. A failure is an `osv.issues` row with reason `schema_invalid` and the JSON path, and the record still goes through: the feed mixes schema versions and the schema forbids unknown properties, so rejecting would drop real advisories. A version we have no schema for gives `unknown_schema_version` and is validated against the newest older schema we have. A record without a readable `id` and `modified` is still dead-lettered, as before.
-
-  Each processor emits only its own ecosystem's affected entries: base ecosystem before the colon, so `Debian:12` counts as `Debian`. Each entry has parsed and canonicalised PURL parts, `versions`, ranges with ordered events (`introduced`, `fixed`, `last_affected`, `limit`) and optional severity vectors. Entries for other ecosystems are counted as out of scope, not raised as issues. Each processor stamps its own integer `processor_version`.
+- **Processor.** Pure Python with no database. It parses each record, validates it against the OSV schema, and emits the top-level fields plus the original JSON. Each processor stamps its own integer `processor_version`. Identity (grouping and authority) is not computed here: it is a read-side concern (below).
+  - **Schema validation.** Each record is validated against the official OSV JSON Schema for its declared `schema_version` (1.0.0 if absent), as the OSV data-quality guidance expects. A failure is an `osv.issues` row with reason `schema_invalid` and the JSON path, and the record still goes through: the feed mixes schema versions and the schema forbids unknown properties, so rejecting would drop real advisories. A version we have no schema for gives `unknown_schema_version` and is validated against the newest older schema we have. A record without a readable `id` and `modified` is still dead-lettered.
 - **Sink.**
-  - Each ecosystem's view of an advisory gets an `AdvisorySource` row (advisory, ecosystem, `modified`, `processor_version`). An ecosystem's affected rows are replaced only when its incoming `(modified, processor_version)` is newer.
-  - Advisory-level fields come from the newest `modified` seen across ecosystems.
+  - Each ecosystem's view of an advisory gets an `AdvisorySource` row (advisory, ecosystem, `modified`, `processor_version`). Advisory-level fields come from the newest `modified` seen across ecosystems.
   - Withdrawn records are kept. A message the sink can't decode or write is dead-lettered.
-- **Metrics.** `IngestRun` per fetch run (fetched, published and out-of-scope counts, cursor), an `ingest_issues` row in ClickHouse per issue: either a caveat on a record that went through (`accepted`) or a dead letter (`rejected`). Issue reasons: `schema_invalid`, `unknown_schema_version`, `unknown_prefix`, `no_purl`, `invalid_purl`, `fetch_error`, `feed_line_malformed`; a dead letter's reason is its error type. Sink batch counters (created, updated, unchanged, stale) stay in the log lines. Runs and advisories are visible in the Django admin, and issues are queried in ClickHouse.
+- **Read side** (`advisories` app, computed at query time from `Advisory.raw`).
+  - **Group.** Every record has a set of keys: its own ID, its `aliases` and its `upstream` IDs. `related` is a link only. Looking up X returns the records whose keys include X. The match is one level deep: records that share a CVE with a match, but don't list X themselves, aren't followed. In the PyPI data 87 of 18,053 alias pairs (0.5%) are one-sided. A multi-CVE record belongs to each of its CVEs' groups.
+  - **Authority.** Each record's source prefix (`DEBIAN-CVE` and `UBUNTU-CVE` kept whole) maps to a rank from Cloudsmith's table, lowest wins: 1 MAL; 2 GHSA; 3 PYSEC/RUSTSEC/GO/NPM; 4 OSV; 5 DEBIAN-CVE/UBUNTU-CVE; 6 CVE; 7 DSA/DLA/DTLA/RHSA/RHBA/RHEA/USN/LSN; 8 CGA/GSD. The table is used as written, so `DTLA` stays and `DTSA` is unknown until the team confirms. Unknown prefixes (GRADLE, DTSA) rank 9, below every known one. Ranks are one global table. Equal ranks tie-break on the alphabetically lowest ID, within the same ecosystem.
+  - **Why read time.** Rank is our judgement, so changing it needs a code change and no replay. A new alias on an existing record changes the group the moment the sink stores it.
+  - **Primary record.** For a package version, the primary record is the lowest-ranked record in the group that applies to it, excluding withdrawn records.
+  - **Matching.** PyPI names are normalised (PEP 503). Versions are compared with PEP 440. Entries for other ecosystems inside a PyPI record are ignored, and `GIT` ranges can't match a PyPI version.
+- **Policies.** Rego policies live in Postgres, are edited in the admin, and are evaluated by OPA, a stateless service. A policy is a Rego package with a `deny` rule. A package check returns a verdict per policy and the reasons. OPA being unreachable is an error, never an allow. OPA runs with `http.send` disabled, since an admin writes the Rego.
+- **Metrics.** Prometheus scrapes the web app, the processor, the sink, Celery and a Kafka exporter. Grafana shows dashboards provisioned from files in the repo, and reads ClickHouse for issue counts. Key metrics: consumer lag per group, throughput, dead letters and issues by stage and reason, seconds since the last successful sync per ecosystem, and request rate, errors and latency percentiles per endpoint. Labels never carry OSV IDs. `IngestRun` stays in Postgres and the admin.
 - **Republish guard.** `--zip` only bootstraps an ecosystem with no baseline. A downloaded bulk load counts as a rebuild. Bulk and sync for one ecosystem never overlap, enforced by a Postgres advisory lock.
-- **Dead-letter queue (added in Task 2).** One `osv.dlq` topic for every stage. A dead letter carries the stage, error type, message and cause, source topic/partition/offset, the original key and value bytes verbatim, OSV ID and ecosystem when known, and the time. A message's offset is committed only once it is confirmed on its output topic or on `osv.dlq`. Per-record failures (undecodable bytes, bad JSON, id/key mismatch, unencodable output) are dead-lettered; infrastructure failures (unconfirmed flush, broker errors, registry outages) are not, and crash the stage to be retried. Data-quality caveats on records that did go through stay on `osv.issues`.
+- **Dead-letter queue (added in Task 2).** One `osv.dlq` topic for every stage. A dead letter carries the stage, error type, message and cause, source topic/partition/offset, the original key and value bytes verbatim, OSV ID and ecosystem when known, and the time. A message's offset is committed only once it is confirmed on its output topic or on `osv.dlq`. Per-record failures (undecodable bytes, bad JSON, id/key mismatch, unencodable output) are dead-lettered. Infrastructure failures (unconfirmed flush, broker errors, registry outages) are not, and crash the stage to be retried. Data-quality caveats on records that did go through stay on `osv.issues`.
 - **Delivery.** At-least-once with idempotent consumers. Offsets are committed only after the producer flushes or the database commits. No Kafka transactions.
-- **Documented gap.** There's no per-record history, so we can't yet reproduce past decisions. We'll come back to it.
+- **Docs.** The README is an explainer and an index. Pages under `docs/` cover the components, the concepts, the ETL flow and sequence diagrams. Each task updates its page as it lands, and the last task consolidates them. No ADRs: this is a how-to, not a decision log.
+- **Out of scope.** Authentication on the API, other ecosystems (Maven and Debian may come later), per-record history.
 
 ## Background
-- Feed profiles:
+- Feed profiles (Maven and Debian are deferred, kept for later):
   - **PyPI**: 27,280 records (MAL 12,182, PYSEC 8,029, GHSA 7,057, OSV 12); 6 entries without a PURL (all GitHub Actions); 5,886 versions-only entries, mostly malware; 647 withdrawn.
   - **Maven**: 7,354 records (GHSA 7,320, GRADLE 32, MAL 2); no missing PURLs.
   - **Debian**: 80,728 records (DEBIAN-CVE 68,273, DSA 6,780, DLA 5,178, CVE 290, DTSA 207); 79,793 records use `upstream` and only 24 have aliases; 218,698 of 218,701 PURLs carry qualifiers; 3 entries without a PURL; 1,998 withdrawn.
@@ -46,25 +56,37 @@ flowchart LR
     subgraph fetch["Fetch"]
         OSV[(OSV bucket)]
         BEAT[Celery beat]
-        ING["ecosystem ingest<br/>bulk command / sync task"]
+        ING["pypi ingest<br/>bulk command / sync task"]
     end
 
     subgraph kafka["Kafka"]
-        RAW[["osv.raw.&lt;ecosystem&gt;"]]
-        PROC[[osv.processed<br/>key: ecosystem/osv_id]]
+        RAW[["osv.raw.pypi"]]
+        PROC[[osv.processed]]
         ISS[[osv.issues]]
         DLQ[[osv.dlq]]
     end
 
-    PROCR["ecosystem processor"]
+    PROCR["pypi processor"]
 
     subgraph pg["Postgres"]
         RUN[(IngestRun + cursor)]
         ADV[(advisories tables)]
+        POL[(policies)]
     end
 
     subgraph ch["ClickHouse"]
         CHD[(ingest_issues)]
+    end
+
+    subgraph read["Read side (planned)"]
+        API["Lookup API<br/>package to advisories<br/>ID to packages"]
+        CHECK["Policy check endpoint"]
+        OPA{{OPA}}
+    end
+
+    subgraph obs["Observability (planned)"]
+        PROM[Prometheus]
+        GRAF[Grafana]
     end
 
     OSV --> ING
@@ -84,33 +106,44 @@ flowchart LR
     ISS --> CHS[Kafka engine]
     DLQ --> CHS
     CHS --> CHD
-    PROC -.later.-> CHD
-```
 
-Ecosystems: PyPI is built (`pypi_ingest`, PyPI processor, `osv.raw.pypi`). Debian follows in Task 9 with the same shape (`debian_ingest`, Debian processor, `osv.raw.debian`). Each ecosystem has its own ingest job, raw topic and processor. They share `osv.processed`, `osv.issues`, `osv.dlq` and the sink.
+    ADV --> API
+    API --> CHECK
+    POL --> OPA
+    CHECK --> OPA
+
+    PROCR -.metrics.-> PROM
+    S -.metrics.-> PROM
+    API -.metrics.-> PROM
+    PROM --> GRAF
+    CHD --> GRAF
+```
 
 Notes on the diagram:
 
 - `<-->` on `IngestRun`: the ingest job reads the last cursor and writes the new one.
-- ClickHouse's Kafka engine reads both `osv.issues` and `osv.dlq` into one `ingest_issues` table, with an `outcome` column (`accepted` or `rejected`). The topics stay separate because their payloads differ: a dead letter carries the original bytes and source position, an issue is a small note. Nobody re-drives dead letters; they are data-quality failures.
-- ClickHouse's Kafka engine is the consumer, so no service of ours reads those topics. The sink's batch counters are in the log lines only.
+- ClickHouse's Kafka engine reads both `osv.issues` and `osv.dlq` into one `ingest_issues` table, with an `outcome` column (`accepted` or `rejected`). The topics stay separate because their payloads differ: a dead letter carries the original bytes and source position, an issue is a small note. Nobody re-drives dead letters. They are data-quality failures.
+- ClickHouse's Kafka engine is the consumer, so no service of ours reads those topics. The sink's batch counters are in the log lines, and become Prometheus counters in Task 9.
 - Every topic's value schema is registered in the Schema Registry by `ensure_topics`. Producers never register schemas.
-- Built so far: ingest, processor, sink, schema validation, `osv.issues` and the ClickHouse tables, all for PyPI (Tasks 1 to 4b). Celery beat and Debian are not built yet.
+- Built so far: ingest, processor, sink, schema validation, `osv.issues` and the ClickHouse tables (Tasks 1 to 4b). The read side, Celery, OPA and observability are planned.
+- The Kafka exporter, Celery exporter and Django request metrics are left out of the diagram to keep it readable. Task 9 lists them.
 
 | Unit | Holds | Rule |
 |---|---|---|
-| `schemas/` | `.avsc` per message type, one file per version (`raw_record/v1.avsc`, `processed_advisory/v1..v3.avsc`, `dead_letter/v1.avsc`, `ingest_issue/v1.avsc`) | The contract. Every new field has a default |
-| `src/osv_pipeline/` | OSV input models, message models, `identity.py`, `purls.py`, shared processing, `ecosystems/pypi.py` (later `debian.py`) | Plain Python. No Django, no I/O |
-| `src/advisories/` (Django app) | `Advisory`, `AdvisorySource`, `AdvisoryLink`, `GroupMembership`, `AffectedPackage`, `AffectedRange`, `Severity`, admin | Read by this week's matching |
-| `src/ingestion/` (Django app) | `IngestRun`, fetch sources, Kafka loops, Avro serialisation, sink, management commands, Celery tasks, admin | Depends on the other two, never the reverse |
+| `schemas/` | `.avsc` per message type, one file per version (`raw_record/v1.avsc`, `processed_advisory/v1.avsc`, `dead_letter/v1.avsc`, `ingest_issue/v1.avsc`), and the vendored OSV JSON schemas | The contract. Every new field has a default |
+| `src/osv_pipeline/` | Message models, OSV input models, schema validation, shared processing, `ecosystems/pypi.py` | Plain Python. No Django, no I/O |
+| `src/advisories/` (Django app) | `Advisory`, `AdvisorySource`, admin, and the read side: identity, matching, selection, the lookup API | Pure functions for identity and matching. Views stay thin |
+| `src/policies/` (Django app, Task 6) | `Policy`, its admin, the OPA client, the package check | Depends on `advisories` |
+| `src/ingestion/` (Django app) | `IngestRun`, fetch sources, Kafka loops, Avro serialisation, sink, management commands, Celery tasks, admin | Depends on `advisories`, never the reverse |
+| `docs/` | One page per component and concept, plus the ETL flow | Updated by each task |
 
-Errors: specific exceptions with plain-literal messages (`RecordParseError`, `FeedDownloadError`, `RecordFetchError`, `NoBaselineError`, `MessageDeserialisationError`). The pure core raises them. Each stage turns a per-record failure into an issue and carries on. A failure of a whole run marks the run failed and leaves the cursor alone.
+Errors: specific exceptions with plain-literal messages (`RecordParseError`, `FeedDownloadError`, `RecordFetchError`, `NoBaselineError`, `OpaUnavailableError`, `InvalidVersionError`). The pure core raises them. Each stage turns a per-record failure into an issue and carries on. A failure of a whole run marks the run failed and leaves the cursor alone.
 
-Kafka loops take their consumer and producer as parameters (Protocols), so tests can pass fakes. Tests against a real broker and registry run only behind an `integration` pytest marker. Test fixtures are small hand-picked OSV JSON records stored next to the tests: the Django GHSA-2m34-jcjv-45xf, a versions-only MAL record, a multi-CVE GHSA, a withdrawn record, a GitHub Actions entry with no PURL, a GRADLE record, and later the Debian DEBIAN-CVE-2021-44228 and a DSA.
+Kafka loops take their consumer and producer as parameters (Protocols), so tests can pass fakes. Tests against a real broker, registry, ClickHouse or OPA run only behind an `integration` pytest marker. Test fixtures are small hand-picked OSV JSON records stored next to the tests: the Django GHSA-2m34-jcjv-45xf, a versions-only MAL record, a multi-CVE GHSA, a withdrawn record, a GitHub Actions entry with no PURL, and a GRADLE record.
 
 ## Task breakdown
 
-Every task ends with ruff, pyrefly and pytest passing, README (concepts covered) and AGENTS.md updated, and a suggested commit message. Stop after each task for the user.
+Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/` page and AGENTS.md updated, and a suggested commit message. Stop after each task for the user.
 
 ### Task 1: Kafka foundations and raw PyPI ingest from a local zip
 - **Objective:** `pypi_ingest --zip PATH` puts every PyPI record on `osv.raw.pypi` as Avro.
@@ -150,7 +183,7 @@ Every task ends with ruff, pyrefly and pytest passing, README (concepts covered)
 ### Task 4: Schema validation, issues on Kafka and the admin (done)
 - **Objective:** the processor reports data-quality caveats as issues on Kafka, and runs and advisories are visible in the Django admin.
 - **Guidance:**
-  - Write `ingest_issue/v1.avsc` (OSV ID, ecosystem, stage, reason as a string, detail, time, nullable run ID) and register it for `osv.issues`. Schema validation (below) is its first producer, then Tasks 5 and 6.
+  - Write `ingest_issue/v1.avsc` (OSV ID, ecosystem, stage, reason as a string, detail, time, nullable run ID) and register it for `osv.issues`. Schema validation (below) is its only producer.
   - **Schema validation in the PyPI processor.**
     - Vendor the OSV schema files under `schemas/osv/<version>/schema.json`, taken from the `ossf/osv-schema` tag of the same name (`validation/schema.json`). Vendor every released version, 1.0.0 to 1.9.3 (25 files; upstream has no 1.7.1), not only the 7 the PyPI feed declares. 1.0.0 is what the spec assumes for a record with no `schema_version`. Keep old versions, as with `.avsc` files.
     - Add `jsonschema` as a pinned dependency. Validators are built once per version.
@@ -178,80 +211,115 @@ Every task ends with ruff, pyrefly and pytest passing, README (concepts covered)
 - **Admin tests:** a unit test checks the model's columns and nullability against `init.sql`, with no ClickHouse needed. Integration tests use pytest-django's throwaway `test_osv` database, create the real `ingest_issues` DDL in it, and check list, filter, search, no add, no change links, and a flat query count.
 - **As built:** image `clickhouse/clickhouse-server:26.11.20.21`, user `osv`, password from `.env`, HTTP on host port 8123. Consumer groups `osv-clickhouse-issues` and `osv-clickhouse-dlq`.
 
-### Task 5: Identity, as schema v2
-- **Objective:** answer "which records describe CVE-X, and how authoritative is each?" while evolving the schema safely.
+### Task 5: Lookup API (identity and matching at read time)
+- **Objective:** send a package coordinate and get its advisories. Send an ID and get the packages it affects. Authority decides which record is primary.
 - **Guidance:**
-  - `identity.py` gets `source_prefix`, `priority_rank` (the table built inside the function, not a global) and `group_keys`.
-  - `processed_advisory/v2.avsc` adds links (value and kind as strings: alias, upstream or related), group keys, prefix and rank, all with defaults. An unknown prefix produces an `unknown_prefix` issue.
-  - Add the `AdvisoryLink` and `GroupMembership` tables (indexed on value and key). The sink replaces child rows in the batch transaction. Bump the PyPI `processor_version`.
+  - Move the identity helpers into `advisories`: `source_prefix`, `priority_rank` (the table built inside the function, not a global) and `group_keys`. They were drafted in `osv_pipeline/identity.py` and are pure.
+  - **ID to packages.** `GET /api/advisories/<id>/` returns the group (every record with that ID as its own ID or alias), each with prefix, rank, `modified`, withdrawn state and its PyPI affected packages, read from `raw`. The primary record is the lowest rank, then the lowest ID. Add a GIN index on the aliases so the lookup isn't a scan, and check it with `EXPLAIN`.
+  - **Package to advisories.** `GET /api/packages/pypi/<name>/<version>/advisories/`. Normalise the name (PEP 503) and match PyPI `affected` entries. Match the version against `versions` (exact) and `ECOSYSTEM` and `SEMVER` ranges using `packaging` for PEP 440, handling `introduced`, `fixed`, `last_affected` and `limit`. Ignore `GIT` ranges and other ecosystems' entries. Drop withdrawn records. Group the matches and pick a primary per group. Return severity where the record has it (`database_specific.severity` for GHSA, CVSS vectors in `severity`), plus references. MAL has no severity, and the response says so.
+  - Pure functions do the matching and selection. DRF views stay thin. The browsable API is the web page.
+  - Start with jsonb queries over `raw`. Build `AffectedPackage` tables only if the `EXPLAIN` output or the matching code shows they're needed, and record why in the docs.
+  - Errors: an unknown ID is 404, a package with no matches is 200 with an empty list, an unparseable version is 400 (`InvalidVersionError`).
 - **Tests:**
-  - Parametrised prefix and rank cases (GHSA, PYSEC, MAL, DEBIAN-CVE, DTSA, GRADLE, garbage).
-  - Group keys for single-CVE, seven-CVE, GHSA-only, own-ID and upstream-only records.
-  - Data written with v1 reads under v2, checked offline with fastavro schema resolution.
-  - Integration: the registry accepts v2.
+  - Parametrised prefix and rank cases (GHSA, PYSEC, MAL, DEBIAN-CVE, DTLA, DTSA, GRADLE, garbage). Ties go to the lowest ID.
+  - Group keys for single-CVE, seven-CVE, GHSA-only and upstream-only records.
+  - Matching: the Django ranges in order, a versions-only MAL entry, `last_affected`, `limit`, `GIT` ranges ignored, a multi-ecosystem record, a withdrawn record, and PEP 440 oddities (`1.0.post1`, `1!2.0`, a pre-release, an invalid string).
+  - DRF test client: both endpoints, the 404 and 400 cases, and a flat query count.
 - **Demo:**
-  - Replay `osv.raw.pypi` by resetting the processor's consumer group, then query the `CVE-2020-13596` group: the GHSA and PYSEC records with their ranks.
-  - Try a breaking change, such as a new field with no default, and watch the registry reject it.
+  - `CVE-2020-13596` returns GHSA-2m34-jcjv-45xf and PYSEC-2020-32 with their ranks, and GHSA as primary.
+  - `django` at `3.0.6` is affected and `3.0.7` isn't.
+  - A known malicious package shows MAL as primary with no severity.
+  - `EXPLAIN` shows the alias lookup using the index.
 
-### Task 6: Affected packages, ranges and severity, as schema v3
-- **Objective:** store what each advisory affects, sliced by ecosystem.
+### Task 6: Policies in Rego, managed in the admin
+- **Objective:** define Rego policies in the admin, and ask whether a package would be blocked and by which policy.
 - **Guidance:**
-  - Add `packageurl-python`. `purls.py` parses and canonicalises a PURL into type, namespace, name and sorted qualifiers, plus a canonical string without the version.
-  - `processed_advisory/v3.avsc` adds affected entries (PURL parts, qualifiers as a map, `versions`, ranges with ordered event records as kind/value strings, repo) and severities, all with defaults.
-  - The PyPI processor keeps only entries whose base ecosystem is PyPI and counts the rest as out of scope. A missing PURL raises `no_purl` and a bad one `invalid_purl`.
-  - Add `AffectedPackage` (indexed on type, namespace and name), `AffectedRange` and `Severity`, scoped per `AdvisorySource`. Bump `processor_version`.
-  - Check in the real zips whether a multi-ecosystem record appears in several of them.
-- **Tests:** the Django ranges in order; the MAL versions-only entry; the GitHub Actions entry without a PURL; `last_affected` and `limit`; a bad PURL; NuGet entries in the PyPI zip counted, not stored; v1 and v2 data read under v3.
-- **Demo:** count the advisories affecting `pkg:pypi/django`, see the out-of-scope count on the run, and look at the 6 `no_purl` issues.
+  - Add a pinned `opa` compose service (`opa run --server`), reachable only on the compose network, with a capabilities file that removes `http.send`.
+  - New `policies` app. `Policy` has a unique name, a description, the Rego text, an enabled flag and `updated_at`. Its admin is the one editable admin in the project.
+  - Saving a policy pushes it to OPA (`PUT /v1/policies/<name>`). OPA's compile error comes back as a form validation error, so invalid Rego can't be saved. Disabling or deleting removes it from OPA. OPA keeps nothing across restarts, so a `sync_policies` command reloads every enabled policy from Postgres.
+  - Rego convention: package `policies.<name>`, a `deny` set of reason objects. The input is the package (ecosystem, name, version) plus the Task 5 result: each group's primary record, its rank, source, severity, references and withdrawn flag.
+  - `GET /api/packages/pypi/<name>/<version>/check/` builds the input, asks OPA for each enabled policy's `deny`, and returns a dry-run verdict: `blocked`, then per policy the verdict and reasons, then the advisories behind them. It returns 200 either way. A later pull endpoint can turn the verdict into a 403.
+  - OPA unreachable is a 503 (`OpaUnavailableError`), never an allow. Explain fail-closed in the docs.
+  - Seed two policies in a data migration: block any MAL primary record, and block high or critical severity.
+- **Tests:**
+  - The input builder is pure and tested on its own.
+  - The OPA client with `httpx.MockTransport`: success, a compile error, a 5xx, a timeout.
+  - Save of invalid Rego is rejected. Disabling removes the policy. `sync_policies` is idempotent.
+  - Check endpoint with a fake OPA: blocked, allowed, two policies disagreeing, OPA down.
+  - Integration against the real OPA: the seeded policies block a MAL package, allow a clean one, and `http.send` is refused.
+- **Demo:** edit a policy in the admin, break it and read the compile error, fix it, and check a MAL package: blocked by `block-malware`. Disable the policy and the same check is allowed.
 
-### Task 7: Download and incremental sync
+### Task 7: Download and sync
 - **Objective:** no local files needed, and later runs fetch only what changed.
 - **Guidance:**
   - Add `httpx` with explicit timeouts and an injected client.
-  - `pypi_ingest` with no `--zip` downloads `PyPI/all.zip` to a temp file; that's a rebuild.
+  - `pypi_ingest` with no `--zip` downloads `PyPI/all.zip` to a temp file. That's a rebuild.
   - `pypi_ingest --sync` reads `PyPI/modified_id.csv` with a pure `changed_since()` that stops on lines strictly older than the last successful run's `cursor_after`. It fetches each changed `<id>.json` and publishes it.
   - With no baseline it raises `NoBaselineError`. A failed single record becomes `fetch_error`, and a malformed line `feed_line_malformed`. A failed change-feed fetch fails the run.
 - **Tests** (`httpx.MockTransport`): a successful download; HTTP 500, timeout and a truncated zip each give a failed run with no cursor; the stop rule; ties at the cursor; an empty feed; a malformed line; no baseline; one record 404s while the rest succeed.
-- **Demo:** after the bulk load, a sync publishes only the records changed since this morning's export, each traceable from run to advisory in the admin.
+- **Demo:** after the bulk load, a sync publishes only the records changed since the export, each traceable from run to advisory in the admin.
 
-### Task 8: Celery schedule
-- **Objective:** the PyPI sync runs itself every 5 minutes, safely.
+### Task 8: Celery schedule, and a record changing under us
+- **Objective:** the PyPI sync runs itself every 5 minutes, safely, and a change upstream shows up in the lookup API.
 - **Guidance:**
   - Add Redis, a Celery worker and beat to compose, plus `config/celery.py`. Broker and backend URLs come from env, with the JSON serialiser only.
   - The `sync_ecosystem(ecosystem)` shared task calls the same sync function, with the schedule in settings.
   - A Postgres advisory lock (`pg_try_advisory_lock`) per ecosystem is shared with the bulk command. A sync that finds it held logs a skip and exits.
   - Transient `httpx` errors retry automatically with backoff and jitter.
   - Remove the unused `django-celery-beat` unless the user wants schedules editable in the admin. Ask.
+  - Make updates visible: check that the admin shows when an advisory was last written. If it doesn't, add the timestamp.
 - **Tests** (eager mode): the task calls the sync; a held lock means a skip with no run row; a transient error retries; a permanent error fails without retrying.
-- **Demo:** new `IngestRun` rows appear every 5 minutes with no manual action.
+- **Demo:**
+  - New `IngestRun` rows appear every 5 minutes with no manual action.
+  - The adding-a-CVE case: look up `GHSA-2m34-jcjv-45xf` and see its group. Publish a copy to `osv.raw.pypi` with a later `modified` and an extra alias (`CVE-9999-0001`). The sink reports one `updated`, and looking up `CVE-9999-0001` now returns the GHSA record. The group grew with no step of ours recomputing it.
+  - A real change: wait for the schedule to pick up a record that changed upstream, and follow it from run to advisory.
 
-### Task 9: Debian ingest job
-- **Objective:** a second ecosystem, proving per-ecosystem jobs and cross-ecosystem grouping.
+### Task 9: Metrics and dashboards
+- **Objective:** see ingestion failures, consumer lag, freshness and endpoint latency on a dashboard.
 - **Guidance:**
-  - Add `debian_ingest` (bulk and sync to `osv.raw.debian`, created by `ensure_topics`) and a Debian processor (`upstream` grouping, `distro`/`arch` qualifiers, `Debian:N` ecosystems) as a new compose service.
-  - Time each stage on 80,728 records. Baseline from Task 3: the sink stores about 550 messages/s, one row at a time. If the sink is the bottleneck, batch its child writes with `bulk_create` and one query per batch for the stored `(modified, processor_version)` values.
-  - Add Debian to the beat schedule.
-  - Drop the redundant `advisories_advisorysource.advisory_id` index (`db_index=False` on the FK): the `(advisory_id, ecosystem)` unique constraint already serves it.
-- **Tests:** Debian fixtures (upstream-only grouping, qualifiers, release-scoped entries); the Debian processor's own versioning; a query-count assertion that stays flat if we batch.
-- **Demo:** the `CVE-2021-44228` (Log4Shell) group returns the Maven GHSA-jfh8-c2jp-5v3q record alongside the `DEBIAN-CVE` record and any DSA or DLA records. Each shows its source ecosystem, rank and `AdvisorySource`. That's the explanation data for this week's blocked pull.
+  - Add pinned `prometheus` and `grafana` compose services. Datasources (Prometheus and the ClickHouse plugin) and dashboards are provisioned from files in the repo, so the stack comes up with them.
+  - **Endpoints.** `django-prometheus` gives request counts, errors and latency histograms per view. Add a histogram around the OPA call.
+  - **Pipeline.** The processor and sink expose `/metrics` through `prometheus_client`: batches, messages consumed and produced, dead letters, issues, and batch duration, each labelled by stage. Labels never carry OSV IDs.
+  - **Lag.** A pinned Kafka exporter reports consumer group lag for the processor, the sink and the two ClickHouse groups.
+  - **Freshness and failures.** A gauge of seconds since the last successful run per ecosystem, a counter of failed runs, and Celery task metrics through a pinned Celery exporter.
+  - **Issues.** Grafana queries `ingest_issues` in ClickHouse for counts by reason and outcome.
+  - Dashboards: pipeline health (lag, throughput, dead letters, issues, freshness) and API (rate, errors, p50/p95/p99 per endpoint, OPA latency).
+  - Two or three Prometheus rules (lag growing for 5 minutes, no successful sync for 15, a 5xx ratio). They show in the Prometheus UI. There's no Alertmanager.
+- **Tests:** metric names and labels checked against the registry; a counter moves when a fake batch has a dead letter; an integration check that Prometheus reports every target up.
+- **Demo:** stop the sink and watch its lag climb and the rule fire. Plant a bad record and watch the dead-letter and issue panels. Loop requests at the API and watch latency.
 
-## Documented gaps (README and AGENTS.md)
-- No per-record history, so we can't yet reproduce past decisions. We'll revisit.
-- GRADLE's rank and DTLA vs DTSA are unconfirmed. These are questions for the Cloudsmith team.
+### Task 10: Docs
+- **Objective:** the README and `docs/` explain the system well enough that someone could build it from them.
+- **Guidance:**
+  - README: what the system is, the end goal, one diagram, how to run it, and an index of the pages below.
+  - `docs/`: architecture (components and how they depend on each other), the ETL flow with sequence diagrams (bulk load, sync, a failed record, an update reaching the lookup API, a policy check), and a page per concept: Kafka and KRaft, Avro and the registry, DLQ and issues, the upsert rule and idempotency, identity and authority, policies and OPA, metrics, ClickHouse for issues. A running-it page holds every command. A gaps page holds the known gaps.
+  - Earlier tasks update their pages as they land. This task checks that the pages agree with each other and with the code: every command runs, every diagram matches the services, and no page contradicts another. The diagrams drifted from the code once already.
+  - Write in the project voice (the `sound-like-me` skill) and run the AI-ism scrub.
+  - A pytest fails on a broken relative link inside the docs.
+- **Tests:** the link check, plus a read-through of each sequence diagram against the code it describes.
+- **Demo:** follow the README from a clean checkout to a blocked package, with nothing but the docs.
+
+## Documented gaps (README and docs)
+- No per-record history, so we can't yet reproduce past decisions. The lookup shows only the latest version of each record.
+- No authentication on the API. Cloudsmith would put real auth in front of this.
+- Rego is code written by an admin. OPA's sandbox and the disabled `http.send` limit the damage, and the docs say so.
+- Ranks are one global table. Per-ecosystem ranking may be needed once more than PyPI exists.
+- GRADLE and DTSA have no rank in Cloudsmith's table and rank as unknown. The table lists `DTLA`, which may be a typo for DTSA. These are questions for the Cloudsmith team.
+- Only PyPI is ingested. Maven and Debian are deferred. Debian's `upstream` grouping and distro qualifiers are untested here.
 - A new OSV schema release needs a new vendored directory by hand. Until then, records declaring it get an `unknown_schema_version` issue and are checked against the newest schema we hold.
-- Data-quality findings from a measurement pass over the PyPI feed, not yet handled (matching is later work):
+- Data-quality findings from a measurement pass over the PyPI feed:
   - MAL records carry no severity (12,156 of 12,182), so a blocked pull's severity must come from policy.
-  - 157 records have `affected` entries for other ecosystems alongside PyPI ones. Matching must filter on `package.ecosystem`.
+  - 157 records have `affected` entries for other ecosystems alongside PyPI ones. Matching filters on `package.ecosystem`.
   - Range shapes vary: `fixed`, `last_affected` only (1,490), no end at all (6,595, mostly MAL), `versions` list with no ranges (5,857), and `GIT` ranges (1,545) that can't match a PyPI version.
   - 11 PYSEC records have neither ranges nor versions, and `PYSEC-2024-258` has `introduced == fixed`.
 - `IngestionIssue`'s primary key is a lie: `kafka_offset` isn't unique across partitions and topics. Nothing may look a row up by pk, and the admin has no detail pages.
-- Dead letters aren't re-driven: they're data-quality failures, not retries. Until Task 4b they live only in Kafka (30 days). After it, their original bytes still live only in Kafka.
-- Affected entries for ecosystems without a job (Maven, NuGet and others) are counted but not stored until that job exists.
+- Dead letters aren't re-driven: they're data-quality failures, not retries. Their original bytes live only in Kafka for 30 days.
 - A process killed mid-run leaves its `IngestRun` marked `running`.
 
-## Later this week (not this plan)
-PEP 440 matching, primary-record selection (Cloudsmith priority, then the alphabetically lowest ID, from records that apply to the package), a DRF pull endpoint returning a 403 with the group key, primary record, source, severity and references, then Rego/OPA policy.
+## Later (not this plan)
+Maven, then Debian, with the Log4Shell cross-ecosystem group as the demo. A pull endpoint that returns a 403 from the check verdict. Authentication. Per-ecosystem ranks. A ClickHouse history sink on `osv.processed`. The `AffectedPackage` tables, if Task 5 shows they're needed. A schema v2 for `processed_advisory` the first time a change needs a new field.
 
 ## Boy Scout suggestions
 - Bound the existing lower-only pins in `pyproject.toml` in Task 1 (agreed as part of Task 1).
 - The user could add the GRADLE and DTSA questions to `~/Documents/Notes/knowledge/work/cloudsmith/team_questions.md`. Suggest it; don't edit their notes.
+- `settings.AVRO_SCHEMAS_DIR` also locates `schemas/osv/`, so the name is misleading.
