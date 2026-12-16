@@ -66,6 +66,10 @@ KAFKA_REPLICATION_FACTOR = int(os.environ.get("KAFKA_REPLICATION_FACTOR", "1"))
 # `policy` network can reach it, so the host value in .env is a placeholder.
 OPA_URL = os.environ["OPA_URL"]
 OPA_TIMEOUT_SECONDS = float(os.environ.get("OPA_TIMEOUT_SECONDS", "5"))
+# How long the admin's impact preview may spend evaluating before it returns a partial
+# table. Gunicorn kills a worker at 30 s, and building the catalog takes about 4 s.
+POLICY_IMPACT_SECONDS = float(os.environ.get("POLICY_IMPACT_SECONDS", "20"))
+POLICY_IMPACT_ROW_CAP = 100
 
 # The .avsc contract files live at the repo root, beside src/ (copied to /app/schemas).
 AVRO_SCHEMAS_DIR = BASE_DIR.parent / "schemas"

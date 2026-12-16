@@ -200,6 +200,15 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Reasons are the author's.** Each member of a policy's `deny` set is returned as written, so a policy can include any keys it likes.
 - **Try it.** `curl localhost:8000/api/v1/policy/packages/pypi/django/3.0.6/` is blocked by `block_severe` (10 reasons, each a CVE and the GHSA record behind it). `curl localhost:8000/api/v1/policy/packages/pypi/nhmpy/2.4.6/` is blocked by `block_malware` with the MAL record. `django` 3.0.7 is still blocked, by other CRITICAL records. After changing code, `docker compose up -d --build web`.
 
+### Impact preview (Task 6e)
+- **What it answers.** "If I saved this policy, which stored advisories would it block?" Click "Preview impact" on the policy edit page and the draft body is run over every live advisory. The table shows up to 100: the advisory (the CVE when it has one), its primary record and source, the severity label, the packages it names (first three, then a count), and the reasons.
+- **The unit is a vulnerability group.** Records are grouped the way the advisory check groups them (CVE, else GHSA, else own ID), and each group is evaluated once with `package: null`. A policy that reads `input.package` can never match here, and the panel says so. The seeded policies only read vulnerabilities, so they work.
+- **It runs on the server, with strict errors.** The draft is installed under a unique scratch name (`scratch.impact_<random>`), queried with strict errors and removed, so a runtime error fails the preview instead of showing an empty table. The error names the advisory whose input triggered it (a 422). Nothing is stored and nothing is enforced.
+- **Speed.** Building the catalog (26,633 live records into 19,466 groups) takes about 3.5 s. Each evaluation is about 0.8 ms. The scan stops at 100 hits, so a common rule finishes fast (`block_severe` found 100 in 222 groups, 4.0 s end to end) and a rare one scans more (`block_malware` needed 7,334 groups, 9.6 s). A rule that matches nothing scans all 19,466, which took 18.5 s.
+- **Time limit.** Evaluation gets 20 s (`POLICY_IMPACT_SECONDS`). Past that you get the table so far, marked as stopped at the time limit with how many advisories were not checked. Gunicorn kills a worker at 30 s, so the limit plus the catalog build has to stay under that.
+- **What "100" means.** When it stops at 100 the summary says "there may be more". It doesn't count past the cap, because that would mean scanning everything for every click.
+- **Strict errors are narrower than they sound.** `1 / count(input.package.name)` is not an error here. With `package: null` the reference is undefined, so the rule is quietly undefined and nothing is blocked. A real runtime error needs defined arguments, for example `1 / (count(input.vulnerabilities) - 1)`.
+
 ### Kafka (what's changed since ZooKeeper days)
 - **KRaft.** No ZooKeeper since Kafka 4.0. Brokers elect a controller among themselves (Raft) and keep cluster metadata in an internal log. Our single container is both broker and controller.
 - **Listeners and advertised addresses.** A client connects, then Kafka tells it which address to use from then on. Containers need `kafka:9092` and the host needs `localhost:9094`, so there's a listener for each.
@@ -287,7 +296,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 4: schema validation, issues on `osv.issues`, read-only admin
 - [x] Task 4b: ClickHouse reads `osv.issues` and `osv.dlq` into one `ingest_issues` table
 - [x] Task 5: lookup API (package to advisories, ID to packages, authority at read time)
-- [ ] Task 6: policies in Rego, edited in the admin, applied by OPA (6a OPA client, 6b policy admin, 6c policy routes done)
+- [ ] Task 6: policies in Rego, edited in the admin, applied by OPA (6a OPA client, 6b policy admin, 6c policy routes, 6e impact preview done)
 - [ ] Task 7: download and incremental sync
 - [ ] Task 8: Celery schedule, and a record changing under us
 - [ ] Task 9: metrics and dashboards (Prometheus, Grafana)

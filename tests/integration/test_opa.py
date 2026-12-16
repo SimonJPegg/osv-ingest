@@ -5,12 +5,21 @@ import subprocess
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
+from advisories.catalog import vulnerability_catalog
+from advisories.models import Advisory
 from policies.evaluation import check_package, prepare
-from policies.exceptions import OpaEvaluationError, PolicyFailedError, RegoCompileError
+from policies.exceptions import (
+    ImpactEvaluationError,
+    OpaEvaluationError,
+    PolicyFailedError,
+    RegoCompileError,
+)
+from policies.impact import preview_impact
 from policies.inputs import PackageSubject
 from policies.models import Policy
 from policies.opa import OpaClient, build_opa_client
@@ -201,3 +210,52 @@ def test_a_policy_that_errors_at_runtime_fails_the_whole_check(opa: OpaClient) -
         check_package(opa, active, subject, [])
 
     assert caught.value.name == "divides"
+
+
+def stored(osv_id: str, aliases: list[str], label: str | None = None) -> None:
+    """A stored PyPI record, with a GHSA-style severity label when given."""
+    raw: dict[str, Any] = {
+        "id": osv_id,
+        "aliases": aliases,
+        "affected": [{"package": {"ecosystem": "PyPI", "name": "django"}}],
+    }
+    if label:
+        raw["database_specific"] = {"severity": label}
+    Advisory.objects.create(osv_id=osv_id, modified="2024-01-01T00:00:00Z", raw=raw)
+
+
+@pytest.mark.django_db
+def test_the_seeded_policies_find_the_right_advisories_on_the_real_opa(
+    opa: OpaClient,
+) -> None:
+    stored("GHSA-high", ["CVE-1"], "HIGH")
+    stored("GHSA-low", ["CVE-2"], "LOW")
+    stored("MAL-1", [])
+    catalog = vulnerability_catalog()
+
+    severe = preview_impact(
+        opa, Policy.objects.get(name="block_severe").body, catalog, cap=100, seconds=30
+    )
+    malware = preview_impact(
+        opa, Policy.objects.get(name="block_malware").body, catalog, cap=100, seconds=30
+    )
+
+    assert [(r.id, r.reasons[0]["message"]) for r in severe.rows] == [
+        ("CVE-1", "HIGH severity vulnerability")
+    ]
+    assert [r.id for r in malware.rows] == ["MAL-1"]
+    assert severe.rows[0].packages == ("django",)
+    assert "impact_" not in " ".join(opa.list_policies())
+
+
+@pytest.mark.django_db
+def test_a_runtime_error_in_a_draft_fails_the_impact_on_the_real_opa(
+    opa: OpaClient,
+) -> None:
+    stored("GHSA-high", [], "HIGH")
+    body = "deny contains x if { x := 1 / (count(input.vulnerabilities) - 1) }\n"
+
+    with pytest.raises(ImpactEvaluationError) as caught:
+        preview_impact(opa, body, vulnerability_catalog(), cap=100, seconds=30)
+
+    assert caught.value.vulnerability == "GHSA-high"

@@ -2,11 +2,13 @@ from django.contrib import admin, messages
 from django.db import models, transaction
 from django.db.models import Model
 from django.http import HttpRequest
+from django.urls import URLPattern, path
 
 from policies.clients import opa_session
 from policies.exceptions import OpaUnavailableError, RegoCompileError
 from policies.forms import PolicyForm
 from policies.models import Policy
+from policies.preview_views import impact_view
 from policies.services import reconcile
 
 
@@ -60,3 +62,16 @@ class PolicyAdmin(admin.ModelAdmin):
         """Bulk delete skips delete_model, so reconcile here as well."""
         super().delete_queryset(request, queryset)
         self._sync_on_commit(request)
+
+    def get_urls(self) -> list[URLPattern]:
+        """Add the impact preview endpoint, behind the admin's login and CSRF checks."""
+        wrap = self.admin_site.admin_view
+        extra = [
+            path(
+                "preview/impact/",
+                wrap(impact_view),
+                name="policies_policy_preview_impact",
+            ),
+        ]
+        # Ours first: the admin's own "<id>/" patterns would otherwise swallow them.
+        return [*extra, *super().get_urls()]

@@ -293,13 +293,9 @@ Evaluation is `POST /v1/data/policies/<name>/deny` with `{"input": …}`. An emp
 - **6a (done).** Pinned `opa` compose service on an internal network, `httpx` pinned, and `policies/opa.py`: an injected-client `OpaClient` with put, delete, list and `deny`. Errors: `OpaUnavailableError`, `OpaEvaluationError`, `RegoCompileError` (carries `RegoError(message, row)`). No healthcheck: the plain image is distroless, and the `-debug` image's busybox has no `wget` or `nc`. The `policies` app exists (no models yet) and isn't in `INSTALLED_APPS` until 6b. Settings (`OPA_URL`, timeout) arrive with the wiring in 6b/6c.
 - **6b (done).** New `policies` app. `Policy` has a unique slug name, a description, the Rego body, an enabled flag and `updated_at`. Its admin is the one editable admin. Validation on save, install on commit, the `sync_policies` command, and a data migration for the two seeds. Built as admin hooks (`save_model`, `delete_model`, `delete_queryset`) that reconcile once on commit, not as model signals: the warning message needs the request, and reconcile (6c) heals writes made any other way.
 - **6c (done).** The input builder (pure), reconcile-then-evaluate, the three policy routes, trimming `matched`, and the 503 mapping.
-- **6d.** Docs, the demo, and the optional extras if there's time.
-- **6e.** Wasm policy preview in the admin (agreed after 6c; the user wants to see Wasm in use). The policy edit page gets a "Try it" panel that evaluates the draft Rego in the browser against real policy input.
-  - `GET /api/v1/policy/input/packages/pypi/<name>/<version>/` returns the exact input document the input builder gives OPA.
-  - An admin-only compile endpoint takes the draft body, adds the `package` header, runs `opa build -t wasm -e policies/<name>/deny` in a temp directory (timeout, no shell), extracts `policy.wasm` from the bundle and returns the bytes as `application/wasm`. Compile errors reuse save validation's line-adjusted errors. The `opa` binary is copied into the `web` image from the pinned `openpolicyagent/opa:1.23.2` image (multi-stage).
-  - Browser side: `@open-policy-agent/opa-wasm` vendored at a pinned version as a static file (no npm build). The `policy.wasm` is generated per draft and is never a static file.
-  - The server stays the authority. The panel says it is a preview, and a test runs each seeded policy through both OPA and Wasm and compares.
-  - Spike first: how `opa-wasm` reports a runtime error such as `1 / 0`. The panel must show an error, never an empty set.
+- **6d (folded in).** Docs and the demo are in the README. The optional `policy_impact` command became the admin's impact preview (see 6e); `?policy=<name>` is dropped.
+- **6e (done, changed shape).** Started as a browser Wasm "Try it" panel (compile a draft with `opa build -t wasm`, run it in the browser with `@open-policy-agent/opa-wasm`, compare with the server). It was built and verified in headless Chrome, then removed at the user's request, and the page now has only the impact preview. What stayed: `POST` admin endpoint `preview/impact/` runs the draft over every live advisory group (`advisories/catalog.py`, `policies/impact.py`) on the server with strict errors, and returns up to 100 blocked rows with a count of how far the scan got (20 s limit, then a partial table). Measured on 19,466 groups: catalog 3.5 s, 0.8 ms per evaluation, full scan with no matches 18.5 s.
+  - Spike finding worth keeping (opa-wasm 1.10.0, OPA 1.23.2): a runtime error such as `1 / count(input.vulnerabilities)` over an empty list returns `[{"result": []}]` in Wasm ("no denials"), where the server's `strict-builtin-errors=true` returns a 500. The Wasm ABI and the JS SDK have no strict mode. Wasm also rounds division to 18 significant digits, where the server uses floating point. `opa build` prints its errors on stdout.
 
 #### Tests
 - The input builder is pure and tested on its own, including the null package.
@@ -385,7 +381,7 @@ Edit a policy in the admin, break it and read the compile error, fix it. Check a
 ## Later (not this plan)
 Maven, then Debian, with the Log4Shell cross-ecosystem group as the demo. A pull endpoint that returns a 403 from the check verdict. Authentication. Per-ecosystem ranks. A ClickHouse history sink on `osv.processed`. The `AffectedPackage` tables, if Task 5 shows they're needed. A schema v2 for `processed_advisory` the first time a change needs a new field.
 
-- Evaluate compiled Rego (Wasm) on the server instead of an OPA server (a Node service or Python runtime). Not planned: 6e covers Wasm in the browser only.
+- Evaluate compiled Rego (Wasm) instead of running an OPA server, or in the browser. Spiked in 6e and dropped: it needs `opa build -t wasm` on save and it hides runtime errors (see 6e).
 
 ## Boy Scout suggestions
 - Bound the existing lower-only pins in `pyproject.toml` in Task 1 (agreed as part of Task 1).

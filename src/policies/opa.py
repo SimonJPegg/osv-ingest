@@ -79,11 +79,16 @@ class OpaClient(BaseModel):
         _require_success(response)
         return {item["id"]: item["raw"] for item in response.json().get("result", [])}
 
-    def deny(self, name: str, policy_input: Mapping[str, object]) -> tuple[Any, ...]:
+    def deny(
+        self,
+        name: str,
+        policy_input: Mapping[str, object],
+        namespace: str = "policies",
+    ) -> tuple[Any, ...]:
         """Run one policy's `deny` set; empty or undefined means no denials."""
         response = self._send(
             "POST",
-            f"/v1/data/policies/{quote(name, safe='')}/deny",
+            f"/v1/data/{quote(namespace, safe='')}/{quote(name, safe='')}/deny",
             # Without this OPA turns a runtime error in a rule into "undefined",
             # which reads as "no denials": a broken policy would allow everything.
             params={"strict-builtin-errors": "true"},

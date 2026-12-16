@@ -60,3 +60,54 @@ class PolicyFailedError(OpaEvaluationError):
         super().__init__()
         self.name = name
         self.args = (f"policy {name} failed during evaluation",)
+
+
+class InvalidPreviewRequestError(Exception):
+    """A preview request isn't what the panel sends; `reason` is safe to show."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class PreviewNotJsonError(InvalidPreviewRequestError):
+    """The request body isn't JSON."""
+
+    def __init__(self) -> None:
+        super().__init__("body is not valid JSON")
+
+
+class PreviewNotObjectError(InvalidPreviewRequestError):
+    """The request body is JSON but not an object."""
+
+    def __init__(self) -> None:
+        super().__init__("body must be a JSON object")
+
+
+class PreviewPolicyMissingError(InvalidPreviewRequestError):
+    """There is no policy text to preview."""
+
+    def __init__(self) -> None:
+        super().__init__("the policy body must be non-empty text")
+
+
+class PreviewPolicyTooLongError(InvalidPreviewRequestError):
+    """The policy text is bigger than a preview will take."""
+
+    def __init__(self) -> None:
+        super().__init__("the policy body is too long to preview")
+
+
+class PreviewInputNotObjectError(InvalidPreviewRequestError):
+    """The input document isn't a JSON object."""
+
+    def __init__(self) -> None:
+        super().__init__("the input must be a JSON object")
+
+
+class ImpactEvaluationError(Exception):
+    """The draft failed on one advisory, so the impact can't be trusted."""
+
+    def __init__(self, vulnerability: str) -> None:
+        super().__init__(f"the policy failed while evaluating {vulnerability}")
+        self.vulnerability = vulnerability

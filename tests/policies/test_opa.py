@@ -173,3 +173,16 @@ def test_policy_names_cannot_escape_the_path() -> None:
     client_for(handler).deny("../../system", {})
 
     assert seen[0].url.raw_path.startswith(b"/v1/data/policies/..%2F..%2Fsystem/deny")
+
+
+def test_deny_can_query_another_namespace() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"result": []})
+
+    client_for(handler).deny("draft", {}, namespace="scratch")
+    client_for(handler).deny("block_x", {})
+
+    assert paths == ["/v1/data/scratch/draft/deny", "/v1/data/policies/block_x/deny"]

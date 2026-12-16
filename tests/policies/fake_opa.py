@@ -39,7 +39,9 @@ def fake_opa(
                 return httpx.Response(200, json={"result": result})
 
     def deny(name: str) -> httpx.Response:
-        result = (denials or {}).get(name, [])
+        table = denials or {}
+        # "*" answers for any policy name, e.g. a preview's random scratch name.
+        result = table.get(name, table.get("*", []))
         if result is None:
             return httpx.Response(500, json={"code": "internal_error"})
         return httpx.Response(200, json={"result": result})

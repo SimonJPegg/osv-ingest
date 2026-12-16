@@ -1,0 +1,33 @@
+{% extends "admin/change_form.html" %}
+{% load static %}
+
+{% block extrahead %}{{ block.super }}
+<script src="{% static 'policies/preview.js' %}" defer></script>
+<style>
+  #policy-preview [data-level="error"] { color: var(--error-fg, #ba2121); }
+  #policy-preview [data-level="ok"] { color: var(--body-fg, #333); }
+</style>
+{% endblock %}
+
+{% block after_field_sets %}{{ block.super }}
+<fieldset class="module" id="policy-preview">
+  <h2>Impact on stored advisories</h2>
+  <p class="help">
+    Runs the draft over every stored advisory (grouped as the advisory check groups
+    them) and lists up to 100 it would block. This runs on the server with strict
+    errors. Each advisory is checked with no package, so rules that read
+    <code>input.package</code> never match here.
+  </p>
+  <div class="form-row">
+    <button type="button" data-role="impact-run"
+            data-url="{% url 'admin:policies_policy_preview_impact' %}">Preview impact</button>
+  </div>
+  <p data-role="impact-summary"></p>
+  <table data-role="impact-table" hidden>
+    <thead>
+      <tr><th>Advisory</th><th>Primary record</th><th>Severity</th><th>Packages</th><th>Reasons</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+</fieldset>
+{% endblock %}
