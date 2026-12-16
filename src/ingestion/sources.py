@@ -40,7 +40,11 @@ def to_raw_record(
 
 
 def read_zip_records(
-    zip_path: Path, *, ecosystem: str, run_id: int | None
+    zip_path: Path,
+    *,
+    ecosystem: str,
+    run_id: int | None,
+    source: str | None = None,
 ) -> Iterator[RawRecord]:
     """Stream an OSV export zip one record at a time, never all in memory."""
     fetched_at = datetime.now(UTC)
@@ -55,7 +59,7 @@ def read_zip_records(
                 name,
                 payload,
                 ecosystem=ecosystem,
-                source=str(zip_path),
+                source=source or str(zip_path),
                 run_id=run_id,
                 fetched_at=fetched_at,
             )

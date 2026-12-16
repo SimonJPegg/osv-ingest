@@ -1,11 +1,13 @@
 """Real wiring: the only module that builds Kafka clients and registry codecs."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
 from confluent_kafka import Consumer, Message
 from confluent_kafka.schema_registry import SchemaRegistryClient
+from django.conf import settings
 from django.core.management.base import CommandError
 from django.db import close_old_connections
 
@@ -15,7 +17,13 @@ from ingestion.avro import (
     load_schema,
     registry_client,
 )
-from ingestion.exceptions import BaselineExistsError
+from ingestion.exceptions import (
+    BaselineExistsError,
+    ExportDownloadError,
+    FeedUnavailableError,
+    NoBaselineError,
+    PublishIncompleteError,
+)
 from ingestion.kafka import (
     dlq_topic,
     issues_topic,
@@ -27,9 +35,11 @@ from ingestion.kafka import (
 from ingestion.loop import run_until_stopped
 from ingestion.models import IngestRun
 from ingestion.osv_schemas import load_validators
+from ingestion.osv_source import OsvSource, build_osv_http
 from ingestion.processor import ProcessorCodecs, process_batch
-from ingestion.runs import ingest_zip
+from ingestion.runs import ingest_download, ingest_zip
 from ingestion.sink import SinkCodecs, sink_batch, sink_group
+from ingestion.sync import sync_ecosystem
 from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
 from osv_pipeline.process import ProcessorSpec
 from osv_pipeline.schema_validation import validate_schema
@@ -51,6 +61,55 @@ def run_zip_ingest(ecosystem: str, zip_path: Path) -> IngestRun:
         )
     except BaselineExistsError as exc:
         # CommandError makes manage.py print the message and exit 1, no traceback.
+        raise CommandError(str(exc)) from exc
+
+
+@contextmanager
+def osv_source() -> Generator[OsvSource]:
+    """OSV's bucket as an OsvSource from settings, closed when the job is done."""
+    http = build_osv_http(settings.OSV_BASE_URL, settings.OSV_TIMEOUT_SECONDS)
+    try:
+        yield OsvSource(http=http)
+    finally:
+        http.close()
+
+
+def _raw_serialiser(ecosystem: str) -> Callable[[RawRecord], bytes]:
+    """The registry-framed Avro encoder for one ecosystem's raw topic."""
+    return avro_serialiser(
+        registry_client(), load_schema("raw_record/v1"), raw_topic(ecosystem)
+    )
+
+
+def run_download_ingest(ecosystem: str) -> IngestRun:
+    """Bootstrap an ecosystem from OSV's export zip, downloaded for this run."""
+    try:
+        with osv_source() as osv:
+            return ingest_download(
+                ecosystem=ecosystem,
+                osv=osv,
+                producer=make_producer("osv-ingest"),
+                serialise=_raw_serialiser(ecosystem),
+            )
+    except (BaselineExistsError, ExportDownloadError, PublishIncompleteError) as exc:
+        raise CommandError(str(exc)) from exc
+
+
+def run_sync(ecosystem: str) -> IngestRun:
+    """Publish what changed in OSV since the ecosystem's last successful run."""
+    registry = registry_client()
+    try:
+        with osv_source() as osv:
+            return sync_ecosystem(
+                ecosystem,
+                osv=osv,
+                producer=make_producer("osv-ingest"),
+                serialise=_raw_serialiser(ecosystem),
+                serialise_issue=avro_serialiser(
+                    registry, load_schema("ingest_issue/v1"), issues_topic()
+                ),
+            )
+    except (NoBaselineError, FeedUnavailableError, PublishIncompleteError) as exc:
         raise CommandError(str(exc)) from exc
 
 

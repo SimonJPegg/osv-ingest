@@ -12,7 +12,7 @@ Ingests vulnerability data from [osv.dev](https://osv.dev) and gates package pul
 
 ```mermaid
 flowchart LR
-    OSV[(OSV bucket)] -.manual download.-> ZIP[zip file] --> PI[pypi_ingest] --> RAW[[osv.raw.pypi]]
+    OSV[(OSV bucket)] -->|all.zip, or changed records| PI[pypi_ingest] --> RAW[[osv.raw.pypi]]
     PI <--> RUN[(IngestRun + cursor)]
     RAW --> PP[PyPI processor] --> PROC[[osv.processed]] --> S[Postgres sink]
     S --> DB[(advisories tables)]
@@ -32,7 +32,8 @@ cp .env.example .env            # then put real random values in the two secrets
 docker compose up -d --wait     # web, pypi-processor, postgres-sink, postgres, kafka, schema-registry, clickhouse
 docker compose run --rm web python manage.py migrate        # run once, not at container start
 docker compose run --rm web python manage.py ensure_topics  # topics + schemas; safe to repeat
-uv run --env-file .env python src/manage.py pypi_ingest --zip /tmp/pypi_all.zip
+uv run --env-file .env python src/manage.py pypi_ingest             # first time: download OSV's export
+uv run --env-file .env python src/manage.py pypi_ingest --sync      # afterwards: only what changed
 docker compose logs -f pypi-processor   # one line per batch of up to 500
 docker compose logs -f postgres-sink    # created / updated / unchanged / stale per batch
 docker compose run --rm web python manage.py createsuperuser   # once, then http://localhost:8000/admin/
@@ -42,7 +43,7 @@ The processor and the sink run all the time. `ensure_topics` must have run befor
 
 The admin shows runs, advisories and their ecosystem slices, and "Ingestion issues", the issues and dead letters from ClickHouse. It's read-only on purpose. Advisories are rebuilt from Kafka and runs are an audit trail.
 
-`pypi_ingest --zip` bootstraps an ecosystem once. A second run is refused, because republishing an old export could overwrite newer data.
+`pypi_ingest` with no option downloads OSV's export, and `--zip PATH` uses a local copy of one. Both bootstrap an ecosystem once. A second run is refused, because republishing an old export over newer data would regress the compacted raw topic. `pypi_ingest --sync` fetches only what changed since the last successful run, and is refused until a bootstrap has happened.
 
 Checks, run on the host through uv (Django doesn't read `.env` itself, so `--env-file` loads it first):
 
@@ -78,7 +79,7 @@ docker compose up -d --wait postgres kafka schema-registry
 docker compose run --rm web python manage.py migrate
 docker compose run --rm web python manage.py ensure_topics
 docker compose up -d --build --wait            # clickhouse, web, processor, sink
-uv run --env-file .env python src/manage.py pypi_ingest --zip /tmp/pypi_all.zip
+uv run --env-file .env python src/manage.py pypi_ingest   # downloads OSV's export; no zip file needed
 docker compose run --rm web python manage.py createsuperuser   # the admin user is wiped too
 ```
 
@@ -175,6 +176,16 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Capabilities.** Rego can call `http.send`, so a policy author can make OPA send requests. OPA can restrict built-ins with a capabilities file, but only in `opa build`, `check` and `eval`, not in `opa run --server`. We checked: the server happily ran `http.send` against our `web` container. So OPA sits on an `internal: true` network shared only with `web`. It can't reach the internet, Postgres or Kafka, and Docker doesn't publish its port to the host. It can still call `web`. (If you later want the restriction enforced, `opa capabilities --current` prints a capabilities file you can edit, and `opa check --capabilities <file> <policy.rego>` refuses a policy that calls a removed built-in. Nothing in this project uses it.)
 - **Looking at OPA by hand.** There's no host port, so use `docker compose exec web python` with `urllib`. The integration test starts its own OPA container instead.
 - **Injected HTTP client.** `OpaClient` takes an `httpx.Client`, so unit tests pass one built on `httpx.MockTransport` (a function standing in for the network). Errors are explicit: unreachable or non-2xx is `OpaUnavailableError`, a 400 on install is `RegoCompileError` with line numbers, a 500 on a query is `OpaEvaluationError`.
+
+### Download and sync (Task 7)
+- **The change feed.** OSV publishes `PyPI/modified_id.csv`: one `<timestamp>,<id>` line per record, newest first, about 27,000 lines (1.2 MB). Timestamps have nanoseconds; Python keeps microseconds, which is what the records' own `modified` holds.
+- **The stop rule.** `changed_since` reads lines until the first one strictly older than the last successful run's `cursor_after`, then stops, so a sync never reads the old part of the feed. A line equal to the cursor is kept, because fetching one record twice is harmless and missing one is not. Our first real sync found 34 lines at or after the cursor, and the second found only the tie.
+- **Cursor and failures.** A record that can't be fetched becomes a `fetch_error` issue on `osv.issues` and the run continues. If the cursor then moved past it, the next sync would never list it again. So the cursor stops one microsecond before the oldest failure and never moves backwards. The next sync refetches the failed record and everything newer, which is harmless because the pipeline is idempotent. The run is marked succeeded, and its `error` field lists what was skipped. A malformed feed line becomes a `feed_line_malformed` issue and doesn't move the cursor.
+- **What fails a run.** Not being able to read the feed, an unconfirmed Kafka delivery (records or issues), or an export that downloads short or isn't a valid zip. A failed run has no cursor, so the next run ignores it.
+- **Untrusted input.** IDs in the feed become URL paths, so a line whose ID isn't made of letters, digits and `._:-` is rejected as malformed, and the ID is URL-escaped again before it is used.
+- **Download is a bootstrap.** It streams `all.zip` (38.7 MB, about 1.3 s here) to a temp file, checks it against `Content-Length`, reads it with the same code as `--zip`, and deletes it. The run's `source` is the URL, not a temp path. It has the same baseline guard as `--zip`.
+- **One HTTP client, injected.** `OsvSource` wraps an `httpx.Client` with explicit timeouts, like `OpaClient`, so tests use `httpx.MockTransport`. `OSV_BASE_URL` and `OSV_TIMEOUT_SECONDS` are settings.
+- **Sequential fetching.** One request per changed record. That is fine for dozens or hundreds. A long catch-up would want a few threads, and I'd measure first.
 
 ### Policies in the admin (Task 6b)
 - **A policy is a row.** `Policy` has a slug `name`, a description, the Rego `body`, an `enabled` flag and `updated_at`. Postgres is the source of truth. OPA holds a copy that we can rebuild at any time.
@@ -297,7 +308,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 4b: ClickHouse reads `osv.issues` and `osv.dlq` into one `ingest_issues` table
 - [x] Task 5: lookup API (package to advisories, ID to packages, authority at read time)
 - [ ] Task 6: policies in Rego, edited in the admin, applied by OPA (6a OPA client, 6b policy admin, 6c policy routes, 6e impact preview done)
-- [ ] Task 7: download and incremental sync
+- [x] Task 7: download and incremental sync
 - [ ] Task 8: Celery schedule, and a record changing under us
 - [ ] Task 9: metrics and dashboards (Prometheus, Grafana)
 - [ ] Task 10: docs

@@ -1,5 +1,6 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from django.utils import timezone
 from loguru import logger
@@ -7,6 +8,7 @@ from loguru import logger
 from ingestion.exceptions import BaselineExistsError, PublishIncompleteError
 from ingestion.kafka import ProducerLike, raw_topic
 from ingestion.models import IngestRun
+from ingestion.osv_source import OsvSource
 from ingestion.publish import PublishOutcome, publish_records
 from ingestion.sources import read_zip_records
 from osv_pipeline.messages import RawRecord
@@ -59,21 +61,22 @@ def complete_run(run: IngestRun, outcome: PublishOutcome) -> IngestRun:
     return run
 
 
-def ingest_zip(
-    zip_path: Path,
-    *,
+def _bootstrap(
     ecosystem: str,
+    source: str,
+    *,
     producer: ProducerLike,
     serialise: Callable[[RawRecord], bytes],
+    open_records: Callable[[IngestRun], Iterable[RawRecord]],
 ) -> IngestRun:
-    """Bootstrap an ecosystem's raw topic from a local export zip."""
+    """Publish a full export as a bulk run; both the zip and the download use this."""
     # Republishing an old export over newer synced data would regress the topic.
     if has_baseline(ecosystem):
         raise BaselineExistsError()
-    run = start_run(ecosystem, IngestRun.Mode.BULK, str(zip_path))
+    run = start_run(ecosystem, IngestRun.Mode.BULK, source)
     try:
         outcome = publish_records(
-            read_zip_records(zip_path, ecosystem=ecosystem, run_id=run.pk),
+            open_records(run),
             producer=producer,
             topic=raw_topic(ecosystem),
             serialise=serialise,
@@ -82,3 +85,54 @@ def ingest_zip(
         mark_failed(run, repr(exc))
         raise
     return complete_run(run, outcome)
+
+
+def ingest_zip(
+    zip_path: Path,
+    *,
+    ecosystem: str,
+    producer: ProducerLike,
+    serialise: Callable[[RawRecord], bytes],
+) -> IngestRun:
+    """Bootstrap an ecosystem's raw topic from a local export zip."""
+    return _bootstrap(
+        ecosystem,
+        str(zip_path),
+        producer=producer,
+        serialise=serialise,
+        open_records=lambda run: read_zip_records(
+            zip_path, ecosystem=ecosystem, run_id=run.pk
+        ),
+    )
+
+
+def _downloaded_records(
+    osv: OsvSource, ecosystem: str, run: IngestRun
+) -> Iterator[RawRecord]:
+    """Download the export to a temp file, stream its records, then delete it."""
+    with TemporaryDirectory() as workdir:
+        zip_path = Path(workdir) / "all.zip"
+        osv.download_export(ecosystem, zip_path)
+        yield from read_zip_records(
+            zip_path,
+            ecosystem=ecosystem,
+            run_id=run.pk,
+            source=osv.export_url(ecosystem),
+        )
+
+
+def ingest_download(
+    *,
+    ecosystem: str,
+    osv: OsvSource,
+    producer: ProducerLike,
+    serialise: Callable[[RawRecord], bytes],
+) -> IngestRun:
+    """Bootstrap from OSV's export zip, downloaded for this run."""
+    return _bootstrap(
+        ecosystem,
+        osv.export_url(ecosystem),
+        producer=producer,
+        serialise=serialise,
+        open_records=lambda run: _downloaded_records(osv, ecosystem, run),
+    )

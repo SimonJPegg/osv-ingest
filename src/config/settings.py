@@ -71,6 +71,13 @@ OPA_TIMEOUT_SECONDS = float(os.environ.get("OPA_TIMEOUT_SECONDS", "5"))
 POLICY_IMPACT_SECONDS = float(os.environ.get("POLICY_IMPACT_SECONDS", "20"))
 POLICY_IMPACT_ROW_CAP = 100
 
+# OSV's public bucket, where `pypi_ingest` downloads the export and reads the change
+# feed. Overridable so a mirror or a test server can stand in.
+OSV_BASE_URL = os.environ.get(
+    "OSV_BASE_URL", "https://osv-vulnerabilities.storage.googleapis.com"
+)
+OSV_TIMEOUT_SECONDS = float(os.environ.get("OSV_TIMEOUT_SECONDS", "60"))
+
 # The .avsc contract files live at the repo root, beside src/ (copied to /app/schemas).
 AVRO_SCHEMAS_DIR = BASE_DIR.parent / "schemas"
 

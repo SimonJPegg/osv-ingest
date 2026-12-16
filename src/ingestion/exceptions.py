@@ -44,3 +44,33 @@ class MissingMessagePositionError(Exception):
 
     def __init__(self) -> None:
         super().__init__("message has no topic, partition or offset")
+
+
+class NoBaselineError(Exception):
+    """A sync was asked for an ecosystem that has never been bootstrapped."""
+
+    def __init__(self) -> None:
+        super().__init__("no baseline: bootstrap the ecosystem before syncing")
+
+
+class FeedUnavailableError(Exception):
+    """OSV's change feed couldn't be read, so there is nothing safe to sync from."""
+
+    def __init__(self) -> None:
+        super().__init__("the OSV change feed could not be read")
+
+
+class RecordFetchError(Exception):
+    """One record couldn't be fetched; the sync carries on and holds its cursor back."""
+
+    def __init__(self, osv_id: str, reason: str) -> None:
+        super().__init__(f"could not fetch {osv_id}: {reason}")
+        self.osv_id = osv_id
+        self.reason = reason
+
+
+class ExportDownloadError(Exception):
+    """The ecosystem's export zip couldn't be downloaded completely."""
+
+    def __init__(self) -> None:
+        super().__init__("the OSV export could not be downloaded completely")

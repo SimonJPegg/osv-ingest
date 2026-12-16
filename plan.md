@@ -307,7 +307,7 @@ Evaluation is `POST /v1/data/policies/<name>/deny` with `{"input": …}`. An emp
 #### Demo
 Edit a policy in the admin, break it and read the compile error, fix it. Check a MAL package: blocked by `block_malware`. Check `django` 3.0.6: blocked by `block_severe`, with the CVE and record in the reasons. Post a small requirements list and read the summary. Disable a policy and the same check is allowed. Stop OPA and get a 503. Show `http.send` to `postgres` failing from inside OPA.
 
-### Task 7: Download and sync
+### Task 7: Download and sync (done)
 - **Objective:** no local files needed, and later runs fetch only what changed.
 - **Guidance:**
   - `httpx` is already a dependency (added in Task 6a for the OPA client). Use explicit timeouts and an injected client here too.
