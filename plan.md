@@ -234,7 +234,7 @@ Every task ends with ruff, pyrefly and pytest passing, README, the task's `docs/
 
 ### Task 6: Policies in Rego, managed in the admin
 - **Objective:** define Rego policies in the admin, and see their effect on a package and on an advisory.
-- **Status:** design agreed, nothing built. Build order is 6a, 6b, 6c, 6d, stopping after each for the user.
+- **Status:** design agreed. 6a done. Build order is 6a, 6b, 6c, 6d, 6e, stopping after each for the user.
 
 #### Routes
 `lookup/` returns facts and `policy/` returns verdicts about them. A lookup response never contains a policy section, and policy input is built from the same domain objects the lookup uses (`VulnerabilityGroup`, `IdLookup`), never from a serialised response. That keeps the data flow a straight line: lookup, input builder, OPA, verdicts.
@@ -291,9 +291,15 @@ Evaluation is `POST /v1/data/policies/<name>/deny` with `{"input": …}`. An emp
 
 #### Build order
 - **6a (done).** Pinned `opa` compose service on an internal network, `httpx` pinned, and `policies/opa.py`: an injected-client `OpaClient` with put, delete, list and `deny`. Errors: `OpaUnavailableError`, `OpaEvaluationError`, `RegoCompileError` (carries `RegoError(message, row)`). No healthcheck: the plain image is distroless, and the `-debug` image's busybox has no `wget` or `nc`. The `policies` app exists (no models yet) and isn't in `INSTALLED_APPS` until 6b. Settings (`OPA_URL`, timeout) arrive with the wiring in 6b/6c.
-- **6b.** New `policies` app. `Policy` has a unique slug name, a description, the Rego body, an enabled flag and `updated_at`. Its admin is the one editable admin. Validation on save, install on commit, the `sync_policies` command, and a data migration for the two seeds.
-- **6c.** The input builder (pure), reconcile-then-evaluate, the three policy routes, trimming `matched`, and the 503 mapping.
+- **6b (done).** New `policies` app. `Policy` has a unique slug name, a description, the Rego body, an enabled flag and `updated_at`. Its admin is the one editable admin. Validation on save, install on commit, the `sync_policies` command, and a data migration for the two seeds. Built as admin hooks (`save_model`, `delete_model`, `delete_queryset`) that reconcile once on commit, not as model signals: the warning message needs the request, and reconcile (6c) heals writes made any other way.
+- **6c (done).** The input builder (pure), reconcile-then-evaluate, the three policy routes, trimming `matched`, and the 503 mapping.
 - **6d.** Docs, the demo, and the optional extras if there's time.
+- **6e.** Wasm policy preview in the admin (agreed after 6c; the user wants to see Wasm in use). The policy edit page gets a "Try it" panel that evaluates the draft Rego in the browser against real policy input.
+  - `GET /api/v1/policy/input/packages/pypi/<name>/<version>/` returns the exact input document the input builder gives OPA.
+  - An admin-only compile endpoint takes the draft body, adds the `package` header, runs `opa build -t wasm -e policies/<name>/deny` in a temp directory (timeout, no shell), extracts `policy.wasm` from the bundle and returns the bytes as `application/wasm`. Compile errors reuse save validation's line-adjusted errors. The `opa` binary is copied into the `web` image from the pinned `openpolicyagent/opa:1.23.2` image (multi-stage).
+  - Browser side: `@open-policy-agent/opa-wasm` vendored at a pinned version as a static file (no npm build). The `policy.wasm` is generated per draft and is never a static file.
+  - The server stays the authority. The panel says it is a preview, and a test runs each seeded policy through both OPA and Wasm and compares.
+  - Spike first: how `opa-wasm` reports a runtime error such as `1 / 0`. The panel must show an error, never an empty set.
 
 #### Tests
 - The input builder is pure and tested on its own, including the null package.
@@ -378,6 +384,8 @@ Edit a policy in the admin, break it and read the compile error, fix it. Check a
 
 ## Later (not this plan)
 Maven, then Debian, with the Log4Shell cross-ecosystem group as the demo. A pull endpoint that returns a 403 from the check verdict. Authentication. Per-ecosystem ranks. A ClickHouse history sink on `osv.processed`. The `AffectedPackage` tables, if Task 5 shows they're needed. A schema v2 for `processed_advisory` the first time a change needs a new field.
+
+- Evaluate compiled Rego (Wasm) on the server instead of an OPA server (a Node service or Python runtime). Not planned: 6e covers Wasm in the browser only.
 
 ## Boy Scout suggestions
 - Bound the existing lower-only pins in `pyproject.toml` in Task 1 (agreed as part of Task 1).

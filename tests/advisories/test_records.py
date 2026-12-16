@@ -5,7 +5,7 @@ import pytest
 
 from advisories.exceptions import RecordNotFoundError
 from advisories.models import Advisory
-from advisories.records import lookup_id
+from advisories.records import lookup_groups, lookup_id
 
 
 def store(
@@ -111,3 +111,40 @@ def test_the_lookup_is_one_query(django_assert_num_queries: Any) -> None:
         store(f"GHSA-{n}", ["CVE-2020-1"])
     with django_assert_num_queries(1):
         assert len(lookup_id("CVE-2020-1").records) == 4
+
+
+@pytest.mark.django_db
+def test_groups_for_an_id_pick_the_best_live_record() -> None:
+    """No version is involved: the primary is the lowest rank among live records."""
+    store("PYSEC-2020-1", ["CVE-2020-1"])
+    store("GHSA-aaaa", ["CVE-2020-1"])
+
+    (group,) = lookup_groups("CVE-2020-1")
+
+    assert (group.display_id, group.primary.osv_id) == ("CVE-2020-1", "GHSA-aaaa")
+    assert group.primary.matched == ()
+
+
+@pytest.mark.django_db
+def test_groups_ignore_withdrawn_records() -> None:
+    """A withdrawn record can't be primary, and can't even be a member."""
+    store("GHSA-aaaa", ["CVE-2020-1"], withdrawn=datetime(2024, 2, 1, tzinfo=UTC))
+    store("PYSEC-2020-1", ["CVE-2020-1"])
+
+    (group,) = lookup_groups("CVE-2020-1")
+
+    assert [r.osv_id for r in group.records] == ["PYSEC-2020-1"]
+
+
+@pytest.mark.django_db
+def test_groups_are_empty_when_every_record_is_withdrawn() -> None:
+    """Known but dead: nothing to enforce, which is different from unknown."""
+    store("GHSA-aaaa", [], withdrawn=datetime(2024, 2, 1, tzinfo=UTC))
+
+    assert lookup_groups("GHSA-aaaa") == ()
+
+
+@pytest.mark.django_db
+def test_groups_for_an_unknown_id_is_a_specific_error() -> None:
+    with pytest.raises(RecordNotFoundError):
+        lookup_groups("CVE-0000-0")

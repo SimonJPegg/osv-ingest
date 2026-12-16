@@ -42,6 +42,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "advisories",
     "ingestion",
+    "policies",
 ]
 
 # The API is read-only and open: no authentication, by design for this project.
@@ -60,6 +61,11 @@ KAFKA_BOOTSTRAP_SERVERS = os.environ["KAFKA_BOOTSTRAP_SERVERS"]
 SCHEMA_REGISTRY_URL = os.environ["SCHEMA_REGISTRY_URL"]
 # One broker locally; a real cluster would use 3.
 KAFKA_REPLICATION_FACTOR = int(os.environ.get("KAFKA_REPLICATION_FACTOR", "1"))
+
+# OPA evaluates policies. Required like the other backends. Only containers on the
+# `policy` network can reach it, so the host value in .env is a placeholder.
+OPA_URL = os.environ["OPA_URL"]
+OPA_TIMEOUT_SECONDS = float(os.environ.get("OPA_TIMEOUT_SECONDS", "5"))
 
 # The .avsc contract files live at the repo root, beside src/ (copied to /app/schemas).
 AVRO_SCHEMAS_DIR = BASE_DIR.parent / "schemas"

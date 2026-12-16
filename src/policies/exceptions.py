@@ -1,4 +1,5 @@
 # Messages live in each class (ruff TRY003). Raise as `raise XError() from exc`.
+from django.core.exceptions import ValidationError
 from pydantic import BaseModel, ConfigDict
 
 
@@ -31,3 +32,31 @@ class RegoCompileError(Exception):
     def __init__(self, errors: tuple[RegoError, ...]) -> None:
         super().__init__("policy does not compile")
         self.errors = errors
+
+
+class PackageLineError(ValidationError):
+    """A body set its own package, which the system chooses from the policy name."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Remove the package line: the package is set from the policy name.",
+            code="package_line",
+        )
+
+
+class PolicyBrokenError(RegoCompileError):
+    """A stored, enabled policy no longer compiles, so no check can be trusted."""
+
+    def __init__(self, name: str, errors: tuple[RegoError, ...]) -> None:
+        super().__init__(errors)
+        self.name = name
+        self.args = (f"policy {name} does not compile",)
+
+
+class PolicyFailedError(OpaEvaluationError):
+    """A named policy failed while running, so no verdict is possible."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.name = name
+        self.args = (f"policy {name} failed during evaluation",)

@@ -20,7 +20,7 @@ def pypi_candidates(name: str) -> QuerySet[Advisory]:
     )
 
 
-def _finding(advisory: Advisory, matched: tuple[AffectedPackage, ...]) -> Finding:
+def finding_for(advisory: Advisory, matched: tuple[AffectedPackage, ...]) -> Finding:
     """A finding with its rank and groups worked out from the stored record."""
     prefix = source_prefix(advisory.osv_id)
     aliases = advisory.raw.get("aliases", [])
@@ -46,7 +46,7 @@ def _findings(
         packages = affected_packages(advisory.raw, "PyPI")
         matched = matching_entries(packages, name, version)
         if matched:
-            yield _finding(advisory, matched)
+            yield finding_for(advisory, matched)
 
 
 def pypi_vulnerabilities(name: str, version: str) -> tuple[VulnerabilityGroup, ...]:

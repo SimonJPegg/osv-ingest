@@ -259,3 +259,44 @@ def test_a_fix_older_than_its_introduction_leaves_the_range_open(
     package = ranged(*events)
     assert hits(package, "0.5") is False
     assert hits(package, "99.0") is True
+
+
+def test_a_hit_keeps_only_the_range_that_matched() -> None:
+    """Two ranges, one hit: the other is dropped so the policy input stays small."""
+    package = AffectedPackage(
+        ecosystem="PyPI",
+        name="django",
+        purl=None,
+        versions=(),
+        ranges=(
+            AffectedRange(type="ECOSYSTEM", events=(introduced("1.0"), fixed("1.5"))),
+            AffectedRange(type="ECOSYSTEM", events=(introduced("3.0"), fixed("3.1"))),
+        ),
+    )
+
+    (hit,) = matching_entries([package], "django", "3.0.6")
+
+    assert [r.events for r in hit.ranges] == [(introduced("3.0"), fixed("3.1"))]
+
+
+def test_a_hit_keeps_only_the_listed_version_that_matched() -> None:
+    """The 1.48 million listed versions in the feed are mostly noise for one lookup."""
+    (hit,) = matching_entries([listed("1.0", "1.1", "1.2")], "django", "1.1")
+
+    assert hit.versions == ("1.1",)
+
+
+def test_a_range_hit_drops_the_listed_versions() -> None:
+    """A listed version is only kept when it was the reason for the match."""
+    package = AffectedPackage(
+        ecosystem="PyPI",
+        name="django",
+        purl=None,
+        versions=("1.0", "2.0"),
+        ranges=(AffectedRange(type="ECOSYSTEM", events=(introduced("3.0"),)),),
+    )
+
+    (hit,) = matching_entries([package], "django", "3.5")
+
+    assert hit.versions == ()
+    assert len(hit.ranges) == 1

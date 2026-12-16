@@ -81,14 +81,20 @@ def package_affected(package: AffectedPackage, version: Version) -> bool:
     return listed or any(_range_affects(r, version) for r in package.ranges)
 
 
+def _hit(package: AffectedPackage, version: Version) -> AffectedPackage | None:
+    """The entry cut down to what matched: the ranges that hit, the versions equal."""
+    versions = tuple(text for text in package.versions if _parsed(text) == version)
+    ranges = tuple(r for r in package.ranges if _range_affects(r, version))
+    if not versions and not ranges:
+        return None
+    return package.model_copy(update={"versions": versions, "ranges": ranges})
+
+
 def matching_entries(
     packages: Iterable[AffectedPackage], name: str, version_text: str
 ) -> tuple[AffectedPackage, ...]:
-    """The entries that name this package and cover this version."""
+    """The entries covering this version, cut to the ranges and versions that hit."""
     version = parse_version(version_text)
     wanted = normalise_name(name)
-    return tuple(
-        package
-        for package in packages
-        if package.name == wanted and package_affected(package, version)
-    )
+    hits = (_hit(package, version) for package in packages if package.name == wanted)
+    return tuple(hit for hit in hits if hit is not None)

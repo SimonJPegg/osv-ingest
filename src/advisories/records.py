@@ -6,6 +6,8 @@ from advisories.exceptions import RecordNotFoundError
 from advisories.identity import priority_rank, source_prefix
 from advisories.lookup import records_with_key
 from advisories.models import Advisory
+from advisories.packages import finding_for
+from advisories.selection import VulnerabilityGroup, group_findings
 
 
 class PackageRef(BaseModel):
@@ -82,3 +84,13 @@ def lookup_id(key: str) -> IdLookup:
     return IdLookup(
         key=key, primary=live, packages=_package_refs(records), records=records
     )
+
+
+def lookup_groups(key: str) -> tuple[VulnerabilityGroup, ...]:
+    """The vulnerability groups of the live records that go by this ID, for policy."""
+    advisories = list(records_with_key(key))
+    if not advisories:
+        raise RecordNotFoundError()
+    # No version is involved, so nothing "matched": the findings carry no ranges.
+    live = (finding_for(a, ()) for a in advisories if a.withdrawn is None)
+    return group_findings(live)

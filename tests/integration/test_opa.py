@@ -9,8 +9,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from policies.exceptions import OpaEvaluationError, RegoCompileError
+from policies.evaluation import check_package, prepare
+from policies.exceptions import OpaEvaluationError, PolicyFailedError, RegoCompileError
+from policies.inputs import PackageSubject
+from policies.models import Policy
 from policies.opa import OpaClient, build_opa_client
+from policies.services import reconcile, validate_body
 
 pytestmark = pytest.mark.integration
 
@@ -102,3 +106,98 @@ def test_a_runtime_error_fails_the_check_instead_of_allowing(opa: OpaClient) -> 
 
     with pytest.raises(OpaEvaluationError):
         opa.deny("divides", {"zero": 0})
+
+
+@pytest.mark.django_db
+def test_seeded_policies_reconcile_cleanly_and_idempotently(opa: OpaClient) -> None:
+    first = reconcile(opa)
+    second = reconcile(opa)
+
+    assert set(first.pushed) == {"policies/block_malware", "policies/block_severe"}
+    # The text OPA hands back must equal what we sent, or every check would re-push.
+    assert (second.pushed, second.deleted) == ((), ())
+
+
+@pytest.mark.django_db
+def test_seeded_policies_block_what_they_should(opa: OpaClient) -> None:
+    reconcile(opa)
+    mal = {
+        "vulnerabilities": [
+            {"id": "MAL-1", "primary": {"id": "MAL-1", "source": "MAL"}}
+        ]
+    }
+    high = {
+        "vulnerabilities": [
+            {
+                "id": "CVE-1",
+                "primary": {
+                    "id": "GHSA-1",
+                    "source": "GHSA",
+                    "severity": {"label": "HIGH"},
+                },
+            }
+        ]
+    }
+    low = {
+        "vulnerabilities": [
+            {
+                "id": "CVE-2",
+                "primary": {
+                    "id": "GHSA-2",
+                    "source": "GHSA",
+                    "severity": {"label": "LOW"},
+                },
+            }
+        ]
+    }
+    vectors_only = {
+        "vulnerabilities": [
+            {
+                "id": "PYSEC-1",
+                "primary": {
+                    "id": "PYSEC-1",
+                    "source": "PYSEC",
+                    "severity": {"label": None},
+                },
+            }
+        ]
+    }
+
+    assert opa.deny("block_malware", mal)[0]["message"] == "malicious package"
+    assert opa.deny("block_severe", high)[0]["message"] == "HIGH severity vulnerability"
+    assert opa.deny("block_malware", high) == ()
+    assert opa.deny("block_severe", low) == ()
+    assert opa.deny("block_severe", vectors_only) == ()
+    assert opa.deny("block_severe", {"vulnerabilities": []}) == ()
+
+
+def test_a_draft_compile_error_row_matches_the_authors_text(opa: OpaClient) -> None:
+    body = "deny contains x if {\n    x := nope\n}\n"
+
+    with pytest.raises(RegoCompileError) as caught:
+        validate_body(opa, "draft", body)
+
+    assert [error.row for error in caught.value.errors] == [2]
+    assert "scratch/draft" not in opa.list_policies()
+
+
+def test_a_body_with_its_own_package_is_refused_by_opa_too(opa: OpaClient) -> None:
+    # Backstop: the form's regex is the first line of defence, OPA the second.
+    with pytest.raises(RegoCompileError):
+        validate_body(opa, "draft", "package other\ndeny := set()\n")
+
+
+@pytest.mark.django_db
+def test_a_policy_that_errors_at_runtime_fails_the_whole_check(opa: OpaClient) -> None:
+    Policy.objects.create(
+        name="divides",
+        body="deny contains x if { x := 1 / count(input.vulnerabilities) }\n",
+    )
+    subject = PackageSubject(ecosystem="PyPI", name="clean", version="1.0")
+    active = prepare(opa)
+
+    # No vulnerabilities means count is 0, so the division fails inside OPA.
+    with pytest.raises(PolicyFailedError) as caught:
+        check_package(opa, active, subject, [])
+
+    assert caught.value.name == "divides"

@@ -121,7 +121,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 | `src/config/` | The Django *project*: settings, root URLs, health view, the database router, and the read-only admin mixin shared by both apps |
 | `src/advisories/` | Django app holding the data: `Advisory`, `AdvisorySource`, their admin, and `services.store_advisory()` (the upsert rule) |
 | `src/ingestion/` | Django app that moves data: `IngestRun`, zip source, Kafka publishing, the processor and sink loops, dead letters, issues, the OSV schema loader, commands |
-| `src/policies/` | Django app for Task 6. So far the OPA client (`opa.py`) and its errors; models and admin arrive in 6b |
+| `src/policies/` | Django app for Task 6: the `Policy` model and its admin, the OPA client (`opa.py`), `rego.py` (header and line-number helpers), `services.py` (validate a draft, reconcile OPA with Postgres), and the `sync_policies` command |
 | `src/osv_pipeline/` | Plain Python, no Django, no I/O: message models, OSV parsing, `process()`, schema validation, one module per ecosystem |
 | `schemas/` | Avro contract files, one per message type and version. Never edit a released one. `schemas/osv/` holds the 25 released OSV JSON Schema versions |
 | `tests/` | pytest tests mirroring `src/`; `tests/integration/` needs the compose stack |
@@ -175,6 +175,30 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Capabilities.** Rego can call `http.send`, so a policy author can make OPA send requests. OPA can restrict built-ins with a capabilities file, but only in `opa build`, `check` and `eval`, not in `opa run --server`. We checked: the server happily ran `http.send` against our `web` container. So OPA sits on an `internal: true` network shared only with `web`. It can't reach the internet, Postgres or Kafka, and Docker doesn't publish its port to the host. It can still call `web`. (If you later want the restriction enforced, `opa capabilities --current` prints a capabilities file you can edit, and `opa check --capabilities <file> <policy.rego>` refuses a policy that calls a removed built-in. Nothing in this project uses it.)
 - **Looking at OPA by hand.** There's no host port, so use `docker compose exec web python` with `urllib`. The integration test starts its own OPA container instead.
 - **Injected HTTP client.** `OpaClient` takes an `httpx.Client`, so unit tests pass one built on `httpx.MockTransport` (a function standing in for the network). Errors are explicit: unreachable or non-2xx is `OpaUnavailableError`, a 400 on install is `RegoCompileError` with line numbers, a 500 on a query is `OpaEvaluationError`.
+
+### Policies in the admin (Task 6b)
+- **A policy is a row.** `Policy` has a slug `name`, a description, the Rego `body`, an `enabled` flag and `updated_at`. Postgres is the source of truth. OPA holds a copy that we can rebuild at any time.
+- **The body is rules only.** The system puts `package policies.<name>` on the first line before sending it to OPA. Authors can't choose or collide on a package, and a body with its own `package` line is rejected. The name is fixed once saved, because it is the package path and OPA's policy ID (`policies/<name>`).
+- **Line numbers.** The header is exactly one line, so OPA's row N is the author's row N-1. `rego.adjust_errors` shifts them. An error on the header itself shows without a line.
+- **Validation compiles the draft in OPA.** OPA has no dry run, so a draft is installed as `scratch/<name>` under `package scratch.<name>`, then removed. A compile error shows on the body field as `line 2: ...`. If OPA is unreachable the save is refused ("can't validate"), so nothing unvalidated is stored.
+- **Install on commit.** The admin calls `transaction.on_commit` after saving, deleting or bulk-deleting, then runs `reconcile`. If the transaction rolled back, OPA never heard about it. If the push fails, the row stays saved and the admin shows a warning.
+- **Reconcile.** It lists OPA's policies, compares their text with what Postgres would generate for every enabled policy, pushes the ones that differ or are missing, and deletes extras under `policies/`. Running it twice changes nothing. OPA forgets everything when it restarts, so `docker compose run --rm web python manage.py sync_policies` brings it back.
+- **Why a row edit in the shell isn't pushed.** The push lives in the admin, because the warning message needs the request. Anything that writes rows some other way is picked up by the reconcile that runs before every check in 6c.
+- **Seeds.** A data migration creates `block_malware` and `block_severe`, enabled. `get_or_create` means a re-run never overwrites an edit, and the migration doesn't call OPA. `block_severe` reads only the severity label (HIGH or CRITICAL), so a PYSEC record with a high CVSS vector but no label is not blocked.
+- **Forms strip whitespace.** Text saved through the admin loses its trailing newline. Reconcile compares exact text, so that stays consistent.
+
+### Policy checks (Task 6c)
+- **Lookup gives facts, policy gives verdicts.** The lookup routes never mention policy. The policy routes build their input from the same domain objects the lookup uses (`VulnerabilityGroup`), not from a serialised lookup response, so the data flows lookup, input builder, OPA, verdict.
+- **Three routes** under `/api/v1/policy/`, open like the lookup routes:
+  - `GET packages/pypi/<name>/<version>/`: would this version be blocked, and which policy says so. A dry run, always 200 when it can answer.
+  - `POST packages/` with `{"packages": [{"ecosystem": "PyPI", "name": "...", "version": "..."}]}`: the same for 1 to 100 packages, with a summary (`total`, `blocked`, `errors`, `by_policy`). An invalid version or an ecosystem other than PyPI becomes an `error` entry for that item and the rest are still checked. A malformed body, an empty list or more than 100 items is a 400.
+  - `GET advisories/<id>/`: which policies fire on the vulnerabilities behind an ID. There is no package, so `input.package` is `null`, and each group's primary is the best live record. Withdrawn records are ignored. An unknown ID is a 404.
+- **What a policy sees.** `input.package` (`ecosystem`, `name`, `version`, or `null`) and `input.vulnerabilities[*]`, each with `id` (the CVE when the group has one), `group`, `primary` and `records`. A record has `id`, `source`, `rank`, `modified`, `summary`, `severity` (`label`, `vectors`), `references` and `matched`. `vulnerabilities` is always a list, empty for a clean package.
+- **`matched` is trimmed.** It holds only the ranges that contained the version and the listed versions equal to it. The feed lists up to thousands of versions per record, which made django 3.0.6 a 210 KB response. It is now about 100 KB. The rest is each primary record appearing twice, as `primary` and inside `records`.
+- **Reconcile before every check.** One reconcile per request, then one `deny` call per enabled policy. OPA forgets everything when it restarts, and a missing policy would read as "no denials". Stopping and starting OPA while the API ran showed it: 503 while down, 200 straight after, with no manual step.
+- **Failure is never an allow.** OPA unreachable is a 503. An enabled policy that doesn't compile, or one that errors while running, is a 500 whose detail names the policy (`policy block_low does not compile`) and nothing more. The compile errors go to the log, not to an open API. A record we can't read is a 500 too. No enabled policies at all means nothing is blocked, which is what an empty rule set says.
+- **Reasons are the author's.** Each member of a policy's `deny` set is returned as written, so a policy can include any keys it likes.
+- **Try it.** `curl localhost:8000/api/v1/policy/packages/pypi/django/3.0.6/` is blocked by `block_severe` (10 reasons, each a CVE and the GHSA record behind it). `curl localhost:8000/api/v1/policy/packages/pypi/nhmpy/2.4.6/` is blocked by `block_malware` with the MAL record. `django` 3.0.7 is still blocked, by other CRITICAL records. After changing code, `docker compose up -d --build web`.
 
 ### Kafka (what's changed since ZooKeeper days)
 - **KRaft.** No ZooKeeper since Kafka 4.0. Brokers elect a controller among themselves (Raft) and keep cluster metadata in an internal log. Our single container is both broker and controller.
@@ -263,7 +287,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 4: schema validation, issues on `osv.issues`, read-only admin
 - [x] Task 4b: ClickHouse reads `osv.issues` and `osv.dlq` into one `ingest_issues` table
 - [x] Task 5: lookup API (package to advisories, ID to packages, authority at read time)
-- [ ] Task 6: policies in Rego, edited in the admin, applied by OPA
+- [ ] Task 6: policies in Rego, edited in the admin, applied by OPA (6a OPA client, 6b policy admin, 6c policy routes done)
 - [ ] Task 7: download and incremental sync
 - [ ] Task 8: Celery schedule, and a record changing under us
 - [ ] Task 9: metrics and dashboards (Prometheus, Grafana)
