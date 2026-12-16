@@ -12,7 +12,6 @@ dependencies = [
     "celery[redis]>=5.7.0,<6",
     "confluent-kafka[avro,schemaregistry]>=2.16.2,<3",
     "django>=6.0.11,<6.1",
-    "django-celery-beat>=2.9.0,<3",
     "django-clickhouse-backend>=2.0,<2.1",
     "djangorestframework>=3.18.3,<3.19",
     "gunicorn>=27.0.1,<28",

@@ -27,7 +27,7 @@ The end goal: hit an endpoint and see a package blocked by a CVE or MAL record, 
   - Withdrawn records are kept. A message the sink can't decode or write is dead-lettered.
 - **Read side** (`advisories` app, computed at query time from `Advisory.raw`).
   - **Group.** Every record has a set of keys: its own ID, its `aliases` and its `upstream` IDs. `related` is a link only. Looking up X returns the records whose keys include X. The match is one level deep: records that share a CVE with a match, but don't list X themselves, aren't followed. In the PyPI data 87 of 18,053 alias pairs (0.5%) are one-sided. A multi-CVE record belongs to each of its CVEs' groups.
-  - **Authority.** Each record's source prefix (`DEBIAN-CVE` and `UBUNTU-CVE` kept whole) maps to a rank from Cloudsmith's table, lowest wins: 1 MAL; 2 GHSA; 3 PYSEC/RUSTSEC/GO/NPM; 4 OSV; 5 DEBIAN-CVE/UBUNTU-CVE; 6 CVE; 7 DSA/DLA/DTLA/RHSA/RHBA/RHEA/USN/LSN; 8 CGA/GSD. The table is used as written, so `DTLA` stays and `DTSA` is unknown until the team confirms. Unknown prefixes (GRADLE, DTSA) rank 9, below every known one. Ranks are one global table. Equal ranks tie-break on the alphabetically lowest ID, within the same ecosystem.
+  - **Authority.** Each record's source prefix (`DEBIAN-CVE` and `UBUNTU-CVE` kept whole) maps to a rank from the given table, lowest wins: 1 MAL; 2 GHSA; 3 PYSEC/RUSTSEC/GO/NPM; 4 OSV; 5 DEBIAN-CVE/UBUNTU-CVE; 6 CVE; 7 DSA/DLA/DTLA/RHSA/RHBA/RHEA/USN/LSN; 8 CGA/GSD. The table is used as written, so `DTLA` stays and `DTSA` is unknown until the team confirms. Unknown prefixes (GRADLE, DTSA) rank 9, below every known one. Ranks are one global table. Equal ranks tie-break on the alphabetically lowest ID, within the same ecosystem.
   - **Why read time.** Rank is our judgement, so changing it needs a code change and no replay. A new alias on an existing record changes the group the moment the sink stores it.
   - **Primary record.** For a package version, the primary record is the lowest-ranked record in the group that applies to it, excluding withdrawn records.
   - **Matching.** PyPI names are normalised (PEP 503). Versions are compared with PEP 440. Entries for other ecosystems inside a PyPI record are ignored, and `GIT` ranges can't match a PyPI version.
@@ -46,7 +46,7 @@ The end goal: hit an endpoint and see a package blocked by a CVE or MAL record, 
   - **Debian**: 80,728 records (DEBIAN-CVE 68,273, DSA 6,780, DLA 5,178, CVE 290, DTSA 207); 79,793 records use `upstream` and only 24 have aliases; 218,698 of 218,701 PURLs carry qualifiers; 3 entries without a PURL; 1,998 withdrawn.
   - The PyPI zip also contains Maven, NuGet, npm and other entries, which is why processed messages are sliced by ecosystem.
 - The bucket serves single records at `https://osv-vulnerabilities.storage.googleapis.com/<ecosystem>/<id>.json` (verified), plus `<ecosystem>/all.zip` and `<ecosystem>/modified_id.csv` (newest first, `<timestamp>,<id>` per line).
-- From the user's notes (`~/Documents/Notes/knowledge/tech/security/vulnerabilities/` and `~/Documents/Notes/knowledge/work/cloudsmith/`): a later `modified` wins; alias recomputation bumps `modified`; withdrawals are only visible in exports and the change feed; never treat a distro record's aliases as its upstream CVE.
+- From the user's notes (`~/Documents/Notes/knowledge/tech/security/vulnerabilities/` and the user's work notes): a later `modified` wins; alias recomputation bumps `modified`; withdrawals are only visible in exports and the change feed; never treat a distro record's aliases as its upstream CVE.
 - Timestamps have nanoseconds and Python's datetime stops at microseconds, so the sync stops on lines strictly older than the cursor and re-processes ties. `processor_version` is an integer so it compares numerically.
 - `confluent-kafka` replaces `kafka-python`, because it has the Avro serialiser and the Schema Registry client.
 
@@ -317,7 +317,7 @@ Edit a policy in the admin, break it and read the compile error, fix it. Check a
 - **Tests** (`httpx.MockTransport`): a successful download; HTTP 500, timeout and a truncated zip each give a failed run with no cursor; the stop rule; ties at the cursor; an empty feed; a malformed line; no baseline; one record 404s while the rest succeed.
 - **Demo:** after the bulk load, a sync publishes only the records changed since the export, each traceable from run to advisory in the admin.
 
-### Task 8: Celery schedule, and a record changing under us
+### Task 8: Celery schedule, and a record changing under us (done, smaller than planned)
 - **Objective:** the PyPI sync runs itself every 5 minutes, safely, and a change upstream shows up in the lookup API.
 - **Guidance:**
   - Add Redis, a Celery worker and beat to compose, plus `config/celery.py`. Broker and backend URLs come from env, with the JSON serialiser only.
@@ -359,10 +359,10 @@ Edit a policy in the admin, break it and read the compile error, fix it. Check a
 
 ## Documented gaps (README and docs)
 - No per-record history, so we can't yet reproduce past decisions. The lookup shows only the latest version of each record.
-- No authentication on the API. Cloudsmith would put real auth in front of this.
+- No authentication on the API. A real deployment would put auth in front of this.
 - Rego is code written by an admin. OPA's sandbox and the disabled `http.send` limit the damage, and the docs say so.
 - Ranks are one global table. Per-ecosystem ranking may be needed once more than PyPI exists.
-- GRADLE and DTSA have no rank in Cloudsmith's table and rank as unknown. The table lists `DTLA`, which may be a typo for DTSA. These are questions for the Cloudsmith team.
+- GRADLE and DTSA have no rank in the given table and rank as unknown. The table lists `DTLA`, which may be a typo for DTSA. These are questions for the team that owns the table.
 - Only PyPI is ingested. Maven and Debian are deferred. Debian's `upstream` grouping and distro qualifiers are untested here.
 - A new OSV schema release needs a new vendored directory by hand. Until then, records declaring it get an `unknown_schema_version` issue and are checked against the newest schema we hold.
 - Data-quality findings from a measurement pass over the PyPI feed:
@@ -385,5 +385,5 @@ Maven, then Debian, with the Log4Shell cross-ecosystem group as the demo. A pull
 
 ## Boy Scout suggestions
 - Bound the existing lower-only pins in `pyproject.toml` in Task 1 (agreed as part of Task 1).
-- The user could add the GRADLE and DTSA questions to `~/Documents/Notes/knowledge/work/cloudsmith/team_questions.md`. Suggest it; don't edit their notes.
+- The user could add the GRADLE and DTSA questions to their work notes. Suggest it; don't edit their notes.
 - `settings.AVRO_SCHEMAS_DIR` also locates `schemas/osv/`, so the name is misleading.

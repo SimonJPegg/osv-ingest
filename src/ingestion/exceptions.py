@@ -74,3 +74,11 @@ class ExportDownloadError(Exception):
 
     def __init__(self) -> None:
         super().__init__("the OSV export could not be downloaded completely")
+
+
+class IngestAlreadyRunningError(Exception):
+    """Another ingest holds this ecosystem's lock, so this one must not start."""
+
+    def __init__(self, ecosystem: str) -> None:
+        super().__init__(f"another ingest for {ecosystem} is already running")
+        self.ecosystem = ecosystem

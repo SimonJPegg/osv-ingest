@@ -30,7 +30,7 @@ class VulnerabilityGroup(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     key: str
-    # Cloudsmith shows the CVE when the group has one, else the primary record's ID.
+    # Show the CVE when the group has one, else the primary record's ID (given rule).
     display_id: str
     primary: Finding
     records: tuple[Finding, ...]

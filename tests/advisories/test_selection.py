@@ -37,7 +37,7 @@ def test_ghsa_outranks_pysec_when_they_share_a_cve() -> None:
 
 
 def test_the_cve_is_the_displayed_id_when_the_group_has_one() -> None:
-    """Cloudsmith shows the CVE, even though the primary record is the GHSA."""
+    """The CVE is shown, even though the primary record is the GHSA."""
     (group,) = group_findings([finding("GHSA-aaaa", ["CVE-2020-1"])])
     assert group.display_id == "CVE-2020-1"
 

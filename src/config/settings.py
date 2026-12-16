@@ -78,6 +78,23 @@ OSV_BASE_URL = os.environ.get(
 )
 OSV_TIMEOUT_SECONDS = float(os.environ.get("OSV_TIMEOUT_SECONDS", "60"))
 
+# Celery runs the scheduled sync. Redis is only the broker: nothing reads task results,
+# because the IngestRun table is the record of what happened.
+CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_TIMEZONE = "UTC"
+# Let the worker start before Redis is up, and keep trying, instead of exiting.
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+CELERY_BEAT_SCHEDULE = {
+    "sync-pypi": {
+        "task": "ingestion.tasks.sync_ecosystem",
+        "schedule": 300.0,
+        "args": ["PyPI"],
+    },
+}
+
 # The .avsc contract files live at the repo root, beside src/ (copied to /app/schemas).
 AVRO_SCHEMAS_DIR = BASE_DIR.parent / "schemas"
 

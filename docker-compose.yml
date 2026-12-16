@@ -14,6 +14,7 @@ x-app: &app
     KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     SCHEMA_REGISTRY_URL: http://schema-registry:8081
     OPA_URL: http://opa:8181
+    CELERY_BROKER_URL: redis://redis:6379/0
 
 services:
   web:
@@ -103,6 +104,41 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  redis:
+    # Only Celery's broker: it holds the queue of tasks beat sends and the worker
+    # takes. Nothing else reads it.
+    image: redis:8.2.13-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  celery-worker:
+    <<: *app
+    command: ["celery", "-A", "config", "worker", "--loglevel=info", "--concurrency=2"]
+    restart: unless-stopped
+    # A warm shutdown lets the task in hand finish.
+    stop_grace_period: 60s
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+
+  celery-beat:
+    <<: *app
+    # The schedule file goes in /tmp: the app user can't write to the code directory.
+    command: ["celery", "-A", "config", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule"]
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
 
   opa:
     # Distroless: no shell, so no healthcheck. A down OPA shows up as a 503 from

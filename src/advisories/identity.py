@@ -35,7 +35,7 @@ def group_keys(
     osv_id: str, aliases: Iterable[str], upstream: Iterable[str]
 ) -> tuple[str, ...]:
     """The groups a record joins: its CVEs, else its GHSAs, else its own ID."""
-    # Cloudsmith's rule: a multi-CVE record joins each CVE's group, none merged.
+    # The rule we were given: a multi-CVE record joins each CVE's group, none merged.
     ids = sorted({osv_id, *aliases, *upstream} - {""})
     for wanted in ("CVE", "GHSA"):
         found = tuple(key for key in ids if source_prefix(key) == wanted)

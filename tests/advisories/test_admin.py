@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
+from django.contrib.auth.models import User
 from django.db import connection
 from django.test import Client
 from django.test.utils import CaptureQueriesContext
@@ -105,3 +106,15 @@ def test_source_list_costs_the_same_queries_for_more_rows(
     for number in range(2, 12):
         make_advisory(f"GHSA-0000-0000-{number:04d}")
     assert query_count(admin_client, url) == few
+
+
+def test_the_advisory_list_shows_when_each_row_was_last_written(
+    client: Client,
+) -> None:
+    """A record that changed under us shows by its updated_at, not just modified."""
+    client.force_login(User.objects.create_superuser("root", password="pw"))  # noqa: S106
+    make_advisory("GHSA-1")
+
+    html = client.get(reverse("admin:advisories_advisory_changelist")).content.decode()
+
+    assert "column-updated_at" in html

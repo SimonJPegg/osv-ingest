@@ -21,6 +21,7 @@ from ingestion.exceptions import (
     BaselineExistsError,
     ExportDownloadError,
     FeedUnavailableError,
+    IngestAlreadyRunningError,
     NoBaselineError,
     PublishIncompleteError,
 )
@@ -32,6 +33,7 @@ from ingestion.kafka import (
     processed_topic,
     raw_topic,
 )
+from ingestion.locks import ecosystem_lock
 from ingestion.loop import run_until_stopped
 from ingestion.models import IngestRun
 from ingestion.osv_schemas import load_validators
@@ -95,21 +97,39 @@ def run_download_ingest(ecosystem: str) -> IngestRun:
         raise CommandError(str(exc)) from exc
 
 
-def run_sync(ecosystem: str) -> IngestRun:
-    """Publish what changed in OSV since the ecosystem's last successful run."""
+def run_sync_job(ecosystem: str) -> IngestRun:
+    """The sync job with real clients wired in; failures propagate as themselves."""
     registry = registry_client()
+    with osv_source() as osv:
+        return sync_ecosystem(
+            ecosystem,
+            osv=osv,
+            producer=make_producer("osv-ingest"),
+            serialise=_raw_serialiser(ecosystem),
+            serialise_issue=avro_serialiser(
+                registry, load_schema("ingest_issue/v1"), issues_topic()
+            ),
+        )
+
+
+def _sync_unless_running(ecosystem: str) -> IngestRun:
+    """Sync under the ecosystem's lock, or refuse if another ingest holds it."""
+    with ecosystem_lock(ecosystem) as acquired:
+        if not acquired:
+            raise IngestAlreadyRunningError(ecosystem)
+        return run_sync_job(ecosystem)
+
+
+def run_sync(ecosystem: str) -> IngestRun:
+    """The command's `run_sync_job`: locked, and errors become CommandError."""
     try:
-        with osv_source() as osv:
-            return sync_ecosystem(
-                ecosystem,
-                osv=osv,
-                producer=make_producer("osv-ingest"),
-                serialise=_raw_serialiser(ecosystem),
-                serialise_issue=avro_serialiser(
-                    registry, load_schema("ingest_issue/v1"), issues_topic()
-                ),
-            )
-    except (NoBaselineError, FeedUnavailableError, PublishIncompleteError) as exc:
+        return _sync_unless_running(ecosystem)
+    except (
+        IngestAlreadyRunningError,
+        NoBaselineError,
+        FeedUnavailableError,
+        PublishIncompleteError,
+    ) as exc:
         raise CommandError(str(exc)) from exc
 
 

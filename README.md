@@ -127,7 +127,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 | `schemas/` | Avro contract files, one per message type and version. Never edit a released one. `schemas/osv/` holds the 25 released OSV JSON Schema versions |
 | `tests/` | pytest tests mirroring `src/`; `tests/integration/` needs the compose stack |
 | `Dockerfile` | Multi-stage build; gunicorn as a non-root user |
-| `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry`, `clickhouse`, `opa` (on its own internal network) |
+| `docker-compose.yml` | `web`, `pypi-processor`, `postgres-sink`, `celery-worker`, `celery-beat` (same image, shared via the `x-app` anchor), `postgres`, `kafka`, `schema-registry`, `clickhouse`, `redis`, `opa` (on its own internal network) |
 | `clickhouse/init.sql` | The ClickHouse tables and views. Run once on first start, create-if-missing only |
 | `plan.md` | The ingestion plan, task by task |
 
@@ -152,12 +152,12 @@ curl localhost:8081/config/osv.raw.pypi-value
 ### Finding records by ID and package (Task 5)
 - **Keys.** A record answers to its own ID, its `aliases` and its `upstream` IDs. `related` is only a link. `advisories/lookup.py` returns every record whose keys include the one you ask for. It looks one level deep: a record that shares a CVE with a match, but never lists the ID you asked for, isn't followed. In the PyPI data that misses 87 of 18,053 alias pairs.
 - **CVEs aren't records here.** The PyPI feed has no `CVE-` records. CVEs appear only as aliases on GHSA, PYSEC and MAL records. That's why "a CVE was added later" means a record gained an alias, not that a new record arrived.
-- **Rank.** `advisories/identity.py` holds Cloudsmith's source ranking: MAL 1, GHSA 2, PYSEC/RUSTSEC/GO/NPM 3, OSV 4, DEBIAN-CVE/UBUNTU-CVE 5, CVE 6, the distro advisories 7, CGA/GSD 8. Lowest wins, and an unknown source ranks 9. Rank isn't in the Kafka message. It's our judgement, so it's computed when you ask, and changing it needs no replay.
+- **Rank.** `advisories/identity.py` holds the source ranking we were given: MAL 1, GHSA 2, PYSEC/RUSTSEC/GO/NPM 3, OSV 4, DEBIAN-CVE/UBUNTU-CVE 5, CVE 6, the distro advisories 7, CGA/GSD 8. Lowest wins, and an unknown source ranks 9. Rank isn't in the Kafka message. It's our judgement, so it's computed when you ask, and changing it needs no replay.
 - **GIN index.** A normal index has one entry per row. A GIN (generalised inverted) index has one entry per *element* of an array or jsonb value, pointing at every row that holds it, like the index at the back of a book. That's what makes "which rows contain this alias" fast. On the 27,281-row table the lookup went from a sequential scan (269 ms) to a bitmap OR of three indexes (0.17 ms). Writes cost a little more, which suits a table that is read far more than it is written.
 - **Affected packages.** `advisories/affected.py` reads a record's `affected` list into frozen models: package name (PEP 503 normalised), PURL, exact `versions`, and ranges as ordered events (`introduced`, `fixed`, `last_affected`, `limit`). Only the asked-for ecosystem is kept, and `Debian:12` counts as `Debian`. It runs on the stored `raw` JSON at query time, so there are no extra tables yet. Over all 27,280 records it finds 32,478 PyPI entries (26,567 `ECOSYSTEM` ranges, 1,593 `GIT` ranges) and 21 with neither versions nor ranges. A wrongly shaped entry raises `MalformedAffectedError`, never a bare `AttributeError`.
 - **Version matching.** `advisories/matching.py` answers "does this entry cover this version?" with PEP 440, through the `packaging` library. A version is affected if it is listed exactly (`1.0` equals `1.0.0`, `1.0.post1` is another release) or sits inside an `ECOSYSTEM` range. A range is a list of events sorted by version: `introduced` starts a span (inclusive), `fixed` and `limit` end it (exclusive), `last_affected` ends it (inclusive), and one range can hold several spans. `introduced == fixed` is an empty range, not an infinite one. `GIT` ranges never match, because a commit hash says nothing about a PyPI version. Pre-releases compare as the data states them: `2.2a1` is the first affected Django 2.2.
 - **Bad versions.** A version you ask about that isn't PEP 440 raises `InvalidVersionError`, which the API turns into a 400. The feed has some too: 2,870 of 1.48 million listed versions and 53 of 53,954 range events (for example `0.9-doduo` and `7.2.0-12.1`). A listed one is skipped, because no valid input can equal it. A range holding an unreadable event never matches. That fails open for those ranges, and it's a decision you can reverse.
-- **Groups and the primary record.** Records about one vulnerability are grouped the way Cloudsmith does it (`advisories/identity.py: group_keys`): by CVE, else by GHSA, else by the record's own ID. A record naming several CVEs joins each CVE's group, and the groups aren't merged. Inside a group the primary record is the lowest rank, then the alphabetically lowest ID, taken only from records that apply to the package version. The displayed ID is the CVE when the group has one, and the primary record's ID otherwise. This is separate from the lookup in `lookup.py`, which answers "which records mention this ID" from the ID itself, its aliases and its upstream IDs.
+- **Groups and the primary record.** Records about one vulnerability are grouped by the rule we were given (`advisories/identity.py: group_keys`): by CVE, else by GHSA, else by the record's own ID. A record naming several CVEs joins each CVE's group, and the groups aren't merged. Inside a group the primary record is the lowest rank, then the alphabetically lowest ID, taken only from records that apply to the package version. The displayed ID is the CVE when the group has one, and the primary record's ID otherwise. This is separate from the lookup in `lookup.py`, which answers "which records mention this ID" from the ID itself, its aliases and its upstream IDs.
 - **Package to vulnerabilities.** `advisories/packages.py: pypi_vulnerabilities(name, version)` is the whole read path: reject a bad version, normalise the name, find candidate records with one indexed query, keep the ones whose entries cover the version, then group and pick primaries. The candidate query is a `@>` containment test on `raw->'affected'`, served by a third GIN index with the `jsonb_path_ops` operator class (smaller and faster than the default, and containment is all we use). On the real table it went from a sequential scan (159 ms) to a bitmap index scan (5.4 ms). End to end, django 3.0.6 returns 25 groups in about 50 ms and 3.0.7 returns 23: `CVE-2020-13596` and `CVE-2020-13254` drop out because 3.0.7 is their fix. Withdrawn records are excluded, which is why `MAL-2026-21795` returns nothing.
 - **The API.** Two read-only lookup endpoints under `/api/v1/lookup/`, open to anyone (no authentication, set explicitly in `REST_FRAMEWORK`). Open them in a browser for DRF's browsable page, or use `curl`.
   - `GET /api/v1/lookup/packages/pypi/<name>/<version>/` returns the vulnerabilities affecting that version, one per group. Each has the primary record (source, rank, severity label and CVSS vectors, references, and the ranges that matched) and every other record in the group. A fixed version returns an empty list with a 200. A version that isn't PEP 440 is a 400.
@@ -186,6 +186,58 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Download is a bootstrap.** It streams `all.zip` (38.7 MB, about 1.3 s here) to a temp file, checks it against `Content-Length`, reads it with the same code as `--zip`, and deletes it. The run's `source` is the URL, not a temp path. It has the same baseline guard as `--zip`.
 - **One HTTP client, injected.** `OsvSource` wraps an `httpx.Client` with explicit timeouts, like `OpaClient`, so tests use `httpx.MockTransport`. `OSV_BASE_URL` and `OSV_TIMEOUT_SECONDS` are settings.
 - **Sequential fetching.** One request per changed record. That is fine for dozens or hundreds. A long catch-up would want a few threads, and I'd measure first.
+
+### Scheduled sync with Celery (Task 8)
+- **Three new services.** `redis` (the broker), `celery-worker` (runs tasks) and `celery-beat` (a clock that sends one task every 5 minutes). Beat doesn't run anything itself. It puts a message on a Redis list, and the worker takes it off and runs `ingestion.tasks.sync_ecosystem("PyPI")`, which is the same sync as `pypi_ingest --sync`.
+- **Redis is only the queue.** Nothing reads task results, because the `IngestRun` table is the record of what happened, so the result backend is disabled. If Redis loses its data, the next beat tick sends the task again. The serializer is JSON only, so a task message can never carry a pickled object.
+- **The schedule is in `settings.CELERY_BEAT_SCHEDULE`.** It's code, so a change is reviewed like any other. `django-celery-beat`, which stores the schedule in the database so it can be edited in the admin, was installed and unused, so I removed it.
+- **The lock.** Before syncing, the task asks Postgres for an advisory lock named after the ecosystem (`pg_try_advisory_lock`). A scheduled run that finds it held logs "skipped" and exits with no run row. `pypi_ingest --sync` takes the same lock and refuses with a clear message instead. The case it exists for: the first sync after a long gap can take longer than 5 minutes, and without the lock the next tick would start a second copy and fetch everything twice. A session-level advisory lock is released by Postgres when the process's connection ends, so a crash can't leave it stuck.
+- **No retries in the task.** The sync runs again 5 minutes later, so the next tick is the retry. A failed run leaves a failed `IngestRun` row and a logged traceback.
+- **Exceptions and Celery.** Our exceptions put their message in `__init__` and take no arguments, so they can't be unpickled from their `args`. Celery wraps them (`UnpickleableExceptionWrapper`) and says `raised unexpected: ...`. The log still names the original class and message.
+- **Watching it.** `docker compose logs -f celery-beat celery-worker`, and the "Ingest runs" list in the admin: a new `sync` row appears every 5 minutes. Run `celery -A config inspect ping` inside the worker to check it's alive.
+- **Demo: a CVE added later.** A GHSA record gains a CVE alias after we've stored it. Nothing recomputes groups: lookups read the stored aliases at query time, so the new alias just starts working.
+  1. `curl localhost:8000/api/v1/lookup/advisories/CVE-9999-0001/` is a 404.
+  2. Publish a copy of `GHSA-2m34-jcjv-45xf` with a later `modified` and the extra alias, as if OSV had sent it. The script reads the stored record and publishes through the same code the ingest uses:
+     ```python
+     import json
+     from datetime import UTC, datetime
+     from advisories.models import Advisory
+     from ingestion.avro import avro_serialiser, load_schema, registry_client
+     from ingestion.kafka import make_producer, raw_topic
+     from ingestion.publish import publish_records
+     from osv_pipeline.messages import RawRecord
+
+     raw = dict(Advisory.objects.get(osv_id="GHSA-2m34-jcjv-45xf").raw)
+     now = datetime.now(UTC)
+     raw["modified"] = now.isoformat().replace("+00:00", "Z")
+     raw["aliases"] = [*raw["aliases"], "CVE-9999-0001"]
+     record = RawRecord(
+         osv_id=raw["id"],
+         ecosystem="PyPI",
+         modified=now,
+         fetched_at=now,
+         source="manual:demo",
+         ingest_run_id=None,
+         payload=json.dumps(raw),
+     )
+     serialise = avro_serialiser(
+         registry_client(), load_schema("raw_record/v1"), raw_topic("PyPI")
+     )
+     print(
+         publish_records(
+             [record],
+             producer=make_producer("demo"),
+             topic=raw_topic("PyPI"),
+             serialise=serialise,
+         )
+     )
+     ```
+     Save it as `/tmp/add_alias.py`, then `docker compose cp /tmp/add_alias.py web:/tmp/ && docker compose exec web python manage.py shell -c "exec(open('/tmp/add_alias.py').read())"`.
+  3. A few seconds later the processor and sink have applied it (the sink logs one `updated`), and the same `curl` returns 200 with the GHSA record. `GET /api/v1/policy/advisories/CVE-9999-0001/` lists both `CVE-2020-13596` and `CVE-9999-0001`: the record now belongs to two groups.
+  4. The Advisories list in the admin shows the row's `updated_at`, which is when we last wrote it.
+  - **Undo it by publishing the true record again with a later `modified`** (the same script with the alias removed). Publishing the original upstream copy doesn't work: its `modified` is older than the one we now hold, so the upsert rule calls it stale. The stored `modified` ends up as the time of the revert. That is the price of a demo that edits stored data.
+- **A real change.** The beat log and the Ingest runs list show it too: in the first hour, the scheduled syncs published 1, 3, 0 and 1 records as OSV changed things upstream. The run that published 0 listed nothing at all, not even the record at the cursor that every other run re-fetches. I can't tell from our side whether the feed was briefly different at that moment. It lost nothing, because the cursor didn't move.
+
 
 ### Policies in the admin (Task 6b)
 - **A policy is a row.** `Policy` has a slug `name`, a description, the Rego `body`, an `enabled` flag and `updated_at`. Postgres is the source of truth. OPA holds a copy that we can rebuild at any time.
@@ -286,7 +338,7 @@ curl localhost:8081/config/osv.raw.pypi-value
 ## Documented gaps
 
 - No per-record history, so we can't yet reproduce what an advisory said when a decision was made.
-- GRADLE's rank and DTLA vs DTSA in Cloudsmith's priority table are unconfirmed: questions for the team.
+- GRADLE's rank and DTLA vs DTSA in the priority table we were given are unconfirmed: questions for the team.
 - `ensure_topics` creates missing topics but doesn't change the config of existing ones.
 - A process killed mid-run leaves its `IngestRun` as `running`.
 - Dead letters and issues are in ClickHouse, but their original bytes live only in Kafka (30 days). There's no re-drive, because the failures are data quality, not retries.
@@ -309,6 +361,6 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [x] Task 5: lookup API (package to advisories, ID to packages, authority at read time)
 - [ ] Task 6: policies in Rego, edited in the admin, applied by OPA (6a OPA client, 6b policy admin, 6c policy routes, 6e impact preview done)
 - [x] Task 7: download and incremental sync
-- [ ] Task 8: Celery schedule, and a record changing under us
+- [x] Task 8: Celery schedule, and a record changing under us
 - [ ] Task 9: metrics and dashboards (Prometheus, Grafana)
 - [ ] Task 10: docs

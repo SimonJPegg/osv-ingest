@@ -18,7 +18,15 @@ class AdvisorySourceInline(ReadOnlyAdminMixin, admin.TabularInline):
 class AdvisoryAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
     """Browse stored advisories; the sink rebuilds them from Kafka, so no edits."""
 
-    list_display = ("osv_id", "modified", "published", "withdrawn", "schema_version")
+    # updated_at is when we last wrote the row, so a record changing under us shows up.
+    list_display = (
+        "osv_id",
+        "modified",
+        "updated_at",
+        "published",
+        "withdrawn",
+        "schema_version",
+    )
     list_filter = ("schema_version", ("withdrawn", admin.EmptyFieldListFilter))
     # "^" searches by prefix (LIKE 'GHSA-2m%'), which the osv_id index can serve.
     search_fields = ("^osv_id",)
