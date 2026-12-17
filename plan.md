@@ -54,64 +54,73 @@ The end goal: hit an endpoint and see a package blocked by a CVE or MAL record, 
 
 ```mermaid
 flowchart LR
-    subgraph fetch["Fetch"]
-        OSV[(OSV bucket)]
-        BEAT[Celery beat]
-        ING["pypi ingest<br/>bulk command / sync task"]
-    end
 
-    subgraph kafka["Kafka"]
-        RAW[["osv.raw.pypi"]]
-        PROC[[osv.processed]]
-        ISS[[osv.issues]]
-        DLQ[[osv.dlq]]
-    end
+  subgraph fetch["Fetch"]
+    OSV[(OSV bucket)]
+  end
 
+
+  subgraph django["Django"]
+    BEAT[Celery beat]
+    ING["pypi ingest<br/>bulk command / sync task"]
     PROCR["pypi processor"]
+    API["Lookup API<br/>package to advisories<br/>ID to packages"]
+    CHECK["Policy endpoints<br/>package, batch, advisory"]
+    S[Postgres sink]
+  end
 
-    subgraph pg["Postgres"]
-        RUN[(IngestRun + cursor)]
-        ADV[(advisories tables)]
-        POL[(policies)]
-    end
+  subgraph kafka["Kafka"]
+    RAW[["osv.raw.pypi"]]
+    PROC[[osv.processed]]
+    ISS[[osv.issues]]
+    DLQ[[osv.dlq]]
+  end
 
-    subgraph ch["ClickHouse"]
-        CHD[(ingest_issues)]
-    end
+  subgraph pg["Postgres"]
+    RUN[(IngestRun + cursor)]
+    ADV[(advisories tables)]
+    POL[(policies)]
+  end
 
-    subgraph read["Read side (planned)"]
-        API["Lookup API<br/>package to advisories<br/>ID to packages"]
-        CHECK["Policy endpoints<br/>package, batch, advisory"]
-        OPA{{OPA}}
-    end
+  subgraph ch["ClickHouse"]
+    CHS[Kafka engine]
+    CHD[(ingest_issues)]
+    CHH[(advisory_history)]
+  end
 
-    subgraph obs["Observability (planned)"]
-        PROM[Prometheus]
-        GRAF[Grafana]
-    end
+  subgraph opa["OPA"]
+    EVAL[evaluate]
+  end
 
-    OSV --> ING
-    BEAT --> ING
-    ING <--> RUN
-    ING --> RAW
+  subgraph obs["Observability (planned)"]
+    PROM[Prometheus]
+    GRAF[Grafana]
+  end
 
-    RAW --> PROCR
-    PROCR --> PROC
-    PROCR --> ISS
-    PROCR --> DLQ
+  OSV --> ING
+  BEAT --> ING
+  ING <--> RUN
+  ING --> RAW
 
-    PROC --> S[Postgres sink]
-    S --> ADV
-    S --> DLQ
+  RAW --> PROCR
+  PROCR --> PROC
+  PROCR --> ISS
+  PROCR --> DLQ
 
-    ISS --> CHS[Kafka engine]
-    DLQ --> CHS
-    CHS --> CHD
+  PROC --> S
+  S --> ADV
 
-    ADV --> API
-    API --> CHECK
-    POL --> OPA
-    CHECK --> OPA
+  ISS --> CHS
+  DLQ --> CHS
+  CHS --> CHD
+
+  PROC --> CHS
+  CHS --> CHH
+
+  ADV --> API
+  API --> CHECK
+  POL --> EVAL
+    CHECK --> EVAL
 
     PROCR -.metrics.-> PROM
     S -.metrics.-> PROM
@@ -124,6 +133,7 @@ Notes on the diagram:
 
 - `<-->` on `IngestRun`: the ingest job reads the last cursor and writes the new one.
 - ClickHouse's Kafka engine reads both `osv.issues` and `osv.dlq` into one `ingest_issues` table, with an `outcome` column (`accepted` or `rejected`). The topics stay separate because their payloads differ: a dead letter carries the original bytes and source position, an issue is a small note. Nobody re-drives dead letters. They are data-quality failures.
+- The same Kafka engine also reads `osv.processed` into `advisory_history`: one row per version of a record, keyed `(ecosystem, osv_id, modified, processor_version)` in a `ReplacingMergeTree`, with the full payload. Postgres and the compacted topic keep only the latest version, so this is the only history (Task 9a).
 - ClickHouse's Kafka engine is the consumer, so no service of ours reads those topics. The sink's batch counters are in the log lines, and become Prometheus counters in Task 9.
 - Every topic's value schema is registered in the Schema Registry by `ensure_topics`. Producers never register schemas.
 - Built so far: ingest, processor, sink, schema validation, `osv.issues` and the ClickHouse tables (Tasks 1 to 4b). The read side, Celery, OPA and observability are planned.
@@ -339,10 +349,12 @@ Edit a policy in the admin, break it and read the compile error, fix it. Check a
   - **Endpoints.** `django-prometheus` gives request counts, errors and latency histograms per view. Add a histogram around the OPA call.
   - **Pipeline.** The processor and sink expose `/metrics` through `prometheus_client`: batches, messages consumed and produced, dead letters, issues, and batch duration, each labelled by stage. Labels never carry OSV IDs.
   - **Lag.** A pinned Kafka exporter reports consumer group lag for the processor, the sink and the two ClickHouse groups.
-  - **Freshness and failures.** A gauge of seconds since the last successful run per ecosystem, a counter of failed runs, and Celery task metrics through a pinned Celery exporter.
+  - **Freshness and failures.** `osv_ingest_last_success_timestamp_seconds` per ecosystem (a timestamp, so a rule computes the age with `time()`), and `osv_ingest_runs_total{ecosystem,status}`, both read from `IngestRun` when Prometheus scrapes. Celery task metrics through a pinned Celery exporter (worker events switched on; the exporter also reports the Redis queue length).
+  - **Postgres.** A pinned `postgres-exporter` with its own `pg_monitor` role: connections, transactions, locks, database size, cache hit ratio and per-table stats for `advisories_advisory` (live and dead tuples, sequential versus index scans), plus one custom query counting held advisory locks (our sync lock).
   - **Issues.** Grafana queries `ingest_issues` in ClickHouse for counts by reason and outcome.
   - Dashboards: pipeline health (lag, throughput, dead letters, issues, freshness) and API (rate, errors, p50/p95/p99 per endpoint, OPA latency).
   - Two or three Prometheus rules (lag growing for 5 minutes, no successful sync for 15, a 5xx ratio). They show in the Prometheus UI. There's no Alertmanager.
+- **Steps.** 9a ClickHouse advisory history, 9b web metrics, 9c processor and sink metrics, 9d Prometheus, the Kafka, Postgres and Celery exporters and the rules, 9e Grafana (all done). A third dashboard, infrastructure, holds the Postgres and Celery panels. The lag rule is `ConsumerLagHigh` (above 1,000 for 5 minutes), not "growing": a stopped consumer on a quiet topic has flat lag.
 - **Tests:** metric names and labels checked against the registry; a counter moves when a fake batch has a dead letter; an integration check that Prometheus reports every target up.
 - **Demo:** stop the sink and watch its lag climb and the rule fire. Plant a bad record and watch the dead-letter and issue panels. Loop requests at the API and watch latency.
 

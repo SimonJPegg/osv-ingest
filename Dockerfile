@@ -28,4 +28,4 @@ EXPOSE 8000
 # Migrations are deliberately not run here: they run once, as
 # `docker compose run --rm web python manage.py migrate`, or every starting
 # container would race to migrate.
-CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--access-logfile", "-"]
+CMD ["gunicorn", "config.wsgi:application", "--config", "config/gunicorn.py"]

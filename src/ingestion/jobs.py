@@ -38,9 +38,15 @@ from ingestion.loop import run_until_stopped
 from ingestion.models import IngestRun
 from ingestion.osv_schemas import load_validators
 from ingestion.osv_source import OsvSource, build_osv_http
-from ingestion.processor import ProcessorCodecs, process_batch
+from ingestion.pipeline_metrics import measured, serve_metrics
+from ingestion.processor import (
+    BatchOutcome,
+    ProcessorCodecs,
+    process_batch,
+    processor_stage,
+)
 from ingestion.runs import ingest_download, ingest_zip
-from ingestion.sink import SinkCodecs, sink_batch, sink_group
+from ingestion.sink import SinkCodecs, SinkOutcome, sink_batch, sink_group, sink_stage
 from ingestion.sync import sync_ecosystem
 from osv_pipeline.messages import DeadLetter, ProcessedAdvisory, RawRecord
 from osv_pipeline.process import ProcessorSpec
@@ -178,17 +184,21 @@ def _processor_handler(spec: ProcessorSpec, consumer: Consumer) -> BatchHandler:
         ),
         write_dead_letter=_dead_letter_writer(registry),
     )
-    return partial(
-        process_batch,
-        consumer=consumer,
-        producer=make_producer(processor_group(spec)),
-        codecs=codecs,
-        spec=spec,
+    return measured(
+        processor_stage(spec),
+        partial(
+            process_batch,
+            consumer=consumer,
+            producer=make_producer(processor_group(spec)),
+            codecs=codecs,
+            spec=spec,
+        ),
     )
 
 
 def run_processor_job(spec: ProcessorSpec, should_stop: Callable[[], bool]) -> None:
     """Run an ecosystem's processor against real Kafka until asked to stop."""
+    serve_metrics(settings.PIPELINE_METRICS_PORT, processor_stage(spec), BatchOutcome)
     _run_consumer(
         processor_group(spec),
         raw_topic(spec.ecosystem),
@@ -219,15 +229,19 @@ def _sink_handler(consumer: Consumer) -> BatchHandler:
         write_dead_letter=_dead_letter_writer(registry),
     )
     return _with_fresh_connection(
-        partial(
-            sink_batch,
-            consumer=consumer,
-            producer=make_producer(sink_group()),
-            codecs=codecs,
+        measured(
+            sink_stage(),
+            partial(
+                sink_batch,
+                consumer=consumer,
+                producer=make_producer(sink_group()),
+                codecs=codecs,
+            ),
         )
     )
 
 
 def run_sink_job(should_stop: Callable[[], bool]) -> None:
     """Run the Postgres sink against real Kafka until asked to stop."""
+    serve_metrics(settings.PIPELINE_METRICS_PORT, sink_stage(), SinkOutcome)
     _run_consumer(sink_group(), processed_topic(), _sink_handler, should_stop)

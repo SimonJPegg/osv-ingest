@@ -52,6 +52,31 @@ SETTINGS
     format_avro_schema_registry_url = 'http://schema-registry:8081',
     kafka_handle_error_mode = 'stream';
 
+-- Every version of an advisory that passes through osv.processed. Postgres keeps only
+-- the newest, and the compacted topic eventually keeps only the newest too, so this is
+-- the one place older versions survive. History starts when this consumer first reads.
+-- The record's `details` field is skipped: it is also inside `payload`.
+CREATE TABLE IF NOT EXISTS processed_queue
+(
+    osv_id String,
+    ecosystem String,
+    modified DateTime64(6, 'UTC'),
+    published Nullable(DateTime64(6, 'UTC')),
+    withdrawn Nullable(DateTime64(6, 'UTC')),
+    summary Nullable(String),
+    schema_version Nullable(String),
+    processor_version Int32,
+    payload String
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'kafka:9092',
+    kafka_topic_list = 'osv.processed',
+    kafka_group_name = 'osv-clickhouse-processed',
+    kafka_format = 'AvroConfluent',
+    format_avro_schema_registry_url = 'http://schema-registry:8081',
+    kafka_handle_error_mode = 'stream';
+
 -- One table for both: an issue is an `accepted` record with a caveat, a dead letter
 -- is a `rejected` one. Text columns use '' for "unknown" (ClickHouse's idiom). Numbers
 -- that can be absent are Nullable, because 0 would be a real partition or offset.
@@ -77,6 +102,30 @@ CREATE TABLE IF NOT EXISTS ingest_issues
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(occurred_at)
 ORDER BY (outcome, stage, reason, occurred_at);
+
+-- One row per version: the sink's own "same version" test is (ecosystem, osv_id,
+-- modified, processor_version), so that is the key. ReplacingMergeTree drops rows with
+-- an equal key during background merges, which absorbs replays and duplicate messages.
+-- Until a merge has run duplicates can still show, so query with FINAL.
+CREATE TABLE IF NOT EXISTS advisory_history
+(
+    ecosystem LowCardinality(String),
+    osv_id String,
+    modified DateTime64(6, 'UTC'),
+    processor_version Int32,
+    published Nullable(DateTime64(6, 'UTC')),
+    withdrawn Nullable(DateTime64(6, 'UTC')),
+    summary String,
+    schema_version LowCardinality(String),
+    payload String CODEC(ZSTD(3)),
+    -- When ClickHouse first saw this version, which is not when OSV published it.
+    seen_at DateTime64(3, 'UTC') DEFAULT now64(3),
+    kafka_topic LowCardinality(String),
+    kafka_partition UInt64,
+    kafka_offset UInt64
+)
+ENGINE = ReplacingMergeTree
+ORDER BY (ecosystem, osv_id, modified, processor_version);
 
 -- Messages the Kafka engine couldn't decode, with their raw bytes.
 CREATE TABLE IF NOT EXISTS kafka_errors
@@ -139,4 +188,27 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS dlq_errors TO kafka_errors AS
 SELECT _topic AS kafka_topic, _partition AS kafka_partition, _offset AS kafka_offset,
        _error AS error, _raw_message AS raw_message
 FROM dlq_queue
+WHERE length(_error) > 0;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS processed_to_advisory_history TO advisory_history AS
+SELECT
+    ecosystem,
+    osv_id,
+    modified,
+    processor_version,
+    published,
+    withdrawn,
+    ifNull(summary, '') AS summary,
+    ifNull(schema_version, '') AS schema_version,
+    payload,
+    _topic AS kafka_topic,
+    _partition AS kafka_partition,
+    _offset AS kafka_offset
+FROM processed_queue
+WHERE length(_error) = 0;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS processed_errors TO kafka_errors AS
+SELECT _topic AS kafka_topic, _partition AS kafka_partition, _offset AS kafka_offset,
+       _error AS error, _raw_message AS raw_message
+FROM processed_queue
 WHERE length(_error) > 0;

@@ -11,6 +11,7 @@ from policies.exceptions import (
     RegoCompileError,
     RegoError,
 )
+from policies.metrics import OPA_REQUEST_SECONDS
 
 
 def build_opa_client(url: str, timeout_seconds: float) -> httpx.Client:
@@ -48,16 +49,20 @@ class OpaClient(BaseModel):
 
     http: httpx.Client
 
-    def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        """Send one request, turning connection failures and timeouts into one error."""
+    def _send(
+        self, operation: str, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        """Send one timed request; connection failures and timeouts become one error."""
         try:
-            return self.http.request(method, url, **kwargs)
+            with OPA_REQUEST_SECONDS.labels(operation).time():
+                return self.http.request(method, url, **kwargs)
         except httpx.TransportError as exc:
             raise OpaUnavailableError() from exc
 
     def put_policy(self, policy_id: str, rego: str) -> None:
         """Install or replace a policy; a body OPA can't compile raises."""
         response = self._send(
+            "put_policy",
             "PUT",
             f"/v1/policies/{quote(policy_id, safe='/')}",
             content=rego.encode(),
@@ -69,13 +74,15 @@ class OpaClient(BaseModel):
 
     def delete_policy(self, policy_id: str) -> None:
         """Remove a policy; one that is already gone counts as removed."""
-        response = self._send("DELETE", f"/v1/policies/{quote(policy_id, safe='/')}")
+        response = self._send(
+            "delete_policy", "DELETE", f"/v1/policies/{quote(policy_id, safe='/')}"
+        )
         if response.status_code != httpx.codes.NOT_FOUND:
             _require_success(response)
 
     def list_policies(self) -> Mapping[str, str]:
         """Return every installed policy's text by ID, for reconciling."""
-        response = self._send("GET", "/v1/policies")
+        response = self._send("list_policies", "GET", "/v1/policies")
         _require_success(response)
         return {item["id"]: item["raw"] for item in response.json().get("result", [])}
 
@@ -87,6 +94,7 @@ class OpaClient(BaseModel):
     ) -> tuple[Any, ...]:
         """Run one policy's `deny` set; empty or undefined means no denials."""
         response = self._send(
+            "deny",
             "POST",
             f"/v1/data/{quote(namespace, safe='')}/{quote(name, safe='')}/deny",
             # Without this OPA turns a runtime error in a rule into "undefined",

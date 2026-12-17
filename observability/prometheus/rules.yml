@@ -1,0 +1,40 @@
+# Alerting rules. There is no Alertmanager, so these only show in the Prometheus UI
+# (Alerts tab) and as the ALERTS series that Grafana can chart.
+groups:
+  - name: osv-ingest
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.job }} has not answered a scrape for 2 minutes"
+
+      # A healthy consumer clears a 500-message batch in well under a second, so lag
+      # above two batches that lasts 5 minutes means it is stuck or far behind. This
+      # doesn't ask for the lag to be rising: a stopped consumer on a quiet topic has a
+      # flat lag, and a rising-only rule would never fire for it.
+      - alert: ConsumerLagHigh
+        expr: sum by (consumergroup, topic) (kafka_consumergroup_lag) > 1000
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.consumergroup }} has had over 1000 messages of lag on {{ $labels.topic }} for 5 minutes"
+
+      # The sync runs every 5 minutes, so 15 minutes without a success means three
+      # missed or failed runs. The timestamp is only set by succeeded runs.
+      - alert: NoSuccessfulSync
+        expr: time() - osv_ingest_last_success_timestamp_seconds > 900
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "No successful {{ $labels.ecosystem }} ingest run for 15 minutes"
+
+      - alert: ServerErrorRatioHigh
+        expr: |
+          sum(rate(django_http_responses_total_by_status_total{status=~"5.."}[5m]))
+          / sum(rate(django_http_responses_total_by_status_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 5% of API responses are 5xx"

@@ -1,0 +1,26 @@
+# Loaded by Grafana at startup. `uid` is fixed so the dashboard JSON can name it.
+# $CLICKHOUSE_USER and $CLICKHOUSE_PASSWORD are substituted from the container's
+# environment, so no secret is stored in this file.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+
+  - name: ClickHouse
+    uid: clickhouse
+    type: grafana-clickhouse-datasource
+    editable: false
+    jsonData:
+      host: clickhouse
+      port: 9000
+      protocol: native
+      username: $CLICKHOUSE_USER
+      defaultDatabase: osv
+    secureJsonData:
+      password: $CLICKHOUSE_PASSWORD

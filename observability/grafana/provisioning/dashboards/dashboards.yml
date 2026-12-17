@@ -1,0 +1,11 @@
+# Tells Grafana to load every JSON file in /var/lib/grafana/dashboards. The files are
+# the source of truth: a change made in the UI is lost on restart (allowUiUpdates off).
+apiVersion: 1
+
+providers:
+  - name: osv
+    type: file
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

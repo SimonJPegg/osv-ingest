@@ -15,6 +15,8 @@ x-app: &app
     SCHEMA_REGISTRY_URL: http://schema-registry:8081
     OPA_URL: http://opa:8181
     CELERY_BROKER_URL: redis://redis:6379/0
+    # Prometheus scrapes web:8000, so Django must accept `web` as a Host.
+    DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,web
 
 services:
   web:
@@ -65,10 +67,13 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_MONITOR_PASSWORD: ${POSTGRES_MONITOR_PASSWORD:?set it in .env}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      # Runs once, on an empty volume: creates the exporter's read-only role.
+      - ./postgres/10-monitor-role.sh:/docker-entrypoint-initdb.d/10-monitor-role.sh:ro
     healthcheck:
       # "started" is not "ready"; pg_isready tells us when it accepts connections.
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
@@ -140,6 +145,70 @@ services:
       redis:
         condition: service_healthy
 
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus_data:/prometheus
+    restart: unless-stopped
+
+  # Consumer group lag per partition, read from the broker's own bookkeeping.
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.12.0
+    command: ["--kafka.server=kafka:9092"]
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    environment:
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB}?sslmode=disable
+      DATA_SOURCE_USER: osv_monitor
+      DATA_SOURCE_PASS: ${POSTGRES_MONITOR_PASSWORD:?set it in .env}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  celery-exporter:
+    image: danihodovic/celery-exporter:0.12.2
+    command: ["--broker-url=redis://redis:6379/0"]
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:12.4.17
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set it in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # Downloaded from grafana.com the first time the container starts, so that start
+      # needs internet. The plugin is kept in the grafana_data volume afterwards.
+      GF_PLUGINS_PREINSTALL: grafana-clickhouse-datasource@4.25.0
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+      - clickhouse
+
   opa:
     # Distroless: no shell, so no healthcheck. A down OPA shows up as a 503 from
     # the policy endpoints instead.
@@ -210,6 +279,8 @@ volumes:
   postgres_data:
   kafka_data:
   clickhouse_data:
+  prometheus_data:
+  grafana_data:
 
 networks:
   # OPA's own network. `internal` means no route to the internet, and only `web`

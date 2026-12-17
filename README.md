@@ -20,6 +20,7 @@ flowchart LR
     PP -->|caveats on records that went through| ISS[[osv.issues]]
     S -->|rows it can't store| DLQ
     ISS --> CH[(ClickHouse ingest_issues)]
+    PROC --> CH2[(ClickHouse advisory_history)]
     DLQ --> CH
 ```
 
@@ -28,7 +29,7 @@ Built so far: `pypi_ingest` → `osv.raw.pypi` (Task 1), the `pypi-processor` se
 ## Running it
 
 ```bash
-cp .env.example .env            # then put real random values in the two secrets
+cp .env.example .env            # then put real random values in the secrets
 docker compose up -d --wait     # web, pypi-processor, postgres-sink, postgres, kafka, schema-registry, clickhouse
 docker compose run --rm web python manage.py migrate        # run once, not at container start
 docker compose run --rm web python manage.py ensure_topics  # topics + schemas; safe to repeat
@@ -54,7 +55,7 @@ uv run --env-file .env pytest                 # unit tests; needs postgres up
 uv run --env-file .env pytest -m integration  # needs the schema registry up
 ```
 
-Ports on the host: Postgres **5432**, Kafka **9094**, Schema Registry **8081**, web **8000**, ClickHouse HTTP **8123** and native **9000**. Inside compose, services use each other's names instead (`postgres:5432`, `kafka:9092`, `schema-registry:8081`); compose overrides the `.env` values for that.
+Ports on the host: Postgres **5432**, Kafka **9094**, Schema Registry **8081**, web **8000**, ClickHouse HTTP **8123** and native **9000**, Prometheus **9090**, Grafana **3000**. Inside compose, services use each other's names instead (`postgres:5432`, `kafka:9092`, `schema-registry:8081`); compose overrides the `.env` values for that.
 
 After changing code, rebuild with `docker compose up -d --build web`.
 
@@ -272,6 +273,55 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **What "100" means.** When it stops at 100 the summary says "there may be more". It doesn't count past the cap, because that would mean scanning everything for every click.
 - **Strict errors are narrower than they sound.** `1 / count(input.package.name)` is not an error here. With `package: null` the reference is undefined, so the rule is quietly undefined and nothing is blocked. A real runtime error needs defined arguments, for example `1 / (count(input.vulnerabilities) - 1)`.
 
+### Metrics on web (Task 9b)
+- **`GET /metrics`** on the same port as the API, open like the rest of it. Anyone who can reach the API can read it. That's a known gap, kept on purpose to avoid a second listener.
+- **Requests.** `django-prometheus`'s two middlewares count requests and time them per view name (`django_http_requests_total_by_view_transport_method_total`, `django_http_requests_latency_seconds_by_view_method`). We use only the middleware, not its database wrappers, which don't know ClickHouse.
+- **OPA.** `osv_opa_request_seconds{operation}` times every call to OPA (`put_policy`, `delete_policy`, `list_policies`, `deny`), including failed ones.
+- **Ingest runs.** `osv_ingest_last_success_timestamp_seconds{ecosystem}` and `osv_ingest_runs_total{ecosystem,status}` are computed from `IngestRun` at scrape time, so no worker has to keep them current and a restart loses nothing. A timestamp beats "seconds since": Prometheus computes `time() - metric` itself, and the age keeps growing if scrapes stop. `osv_ingest_collector_up` is 0 if the database can't be read, so request metrics still come back during a Postgres outage.
+- **Two gunicorn workers, one `/metrics`.** Each worker is a separate process, so a plain counter would show only whichever worker answered the scrape. `prometheus_client`'s multiprocess mode has each worker write to files in `PROMETHEUS_MULTIPROC_DIR` and the view merges them. `config/gunicorn.py` sets the directory before `prometheus_client` is imported (it chooses its storage at import, and workers inherit the master's choice), empties it on start, and marks a dead worker's files as dead.
+- **`describe()` on the collector.** Registering a collector with no `describe` makes the registry call `collect()` once to learn its names, which would run the queries twice per scrape.
+- **Try it:** `curl localhost:8000/metrics | grep -E '^osv_'`. After code changes: `docker compose up -d --build web`.
+
+### Metrics from the processor and sink (Task 9c)
+- **A listener per service.** Each is a plain management-command loop with no web server, so `jobs.run_*_job` starts `prometheus_client`'s `start_http_server` (port `PIPELINE_METRICS_PORT`, default 9100) in a background thread. Compose publishes nothing: Prometheus scrapes `pypi-processor:9100` and `postgres-sink:9100` on the compose network (9d). To look by hand: `docker compose exec pypi-processor python -c "import urllib.request;print(urllib.request.urlopen('http://localhost:9100/metrics').read().decode())"`.
+- **Four metrics, labelled by `stage` only** (`pypi-processor`, `postgres-sink`). Labels never carry an OSV ID, so the number of series is fixed.
+  - `osv_pipeline_batches_total` and `osv_pipeline_consumed_messages_total`.
+  - `osv_pipeline_results_total{stage,result}`: the fields of the stage's batch outcome. The processor reports `processed`, `issues` and `dead_lettered`. The sink reports `created`, `updated`, `unchanged`, `stale` and `dead_lettered`. `issues` counts caveats published, not messages, so a record with two findings adds two.
+  - `osv_pipeline_batch_seconds{stage}`: a histogram of the time to handle one batch, from the consumed messages to the Kafka commit.
+- **Measured around the handler, not inside it.** `measured(stage, handler)` times the existing batch function and adds its `BatchOutcome` or `SinkOutcome`. Those models already carried the counts for the log line (the "for metrics later" in their docstrings), so the stages themselves are unchanged. A batch that raises counts nothing, because the service restarts and the batch is replayed, and counting it now would count it twice.
+- **Series start at zero.** A counter that first appears with the value 1 gives `rate()` and `increase()` nothing to subtract from, so the first batch would be invisible. `register_stage` creates every series at startup.
+- **What it can't tell you.** An idle stage and a stuck stage both show no new batches. Consumer lag (from the Kafka exporter, 9d) is the signal that separates them.
+
+### Prometheus and the exporters (Task 9d)
+- **Prometheus** (`prom/prometheus:v3.17.0`, UI at http://localhost:9090) scrapes every 15 s, keeps 15 days in the `prometheus_data` volume, and loads `observability/prometheus/prometheus.yml` and `rules.yml`. Targets are compose service names. Status > Targets shows each one's health.
+- **Seven jobs.** `web` (`/metrics`), `pypi-processor` and `postgres-sink` (port 9100), and four more that aren't ours:
+  - **`kafka-exporter`** (`danielqsj/kafka-exporter`) reads consumer group offsets from the broker and reports `kafka_consumergroup_lag{consumergroup,topic,partition}`. A group shows up only once it has a committed offset, so the two ClickHouse groups on `osv.issues` and `osv.dlq` are absent while those topics are empty.
+  - **`postgres-exporter`** (`prometheuscommunity`) logs in as `osv_monitor`, a role with only the built-in `pg_monitor` membership (read access to statistics views, nothing else). It reports connections, transactions, locks, database size and per-table stats such as `pg_stat_user_tables_n_live_tup{relname="advisories_advisory"}`, `n_dead_tup` and `idx_scan` against `seq_scan`.
+  - **`celery-exporter`** (`danihodovic`) reads task events from Redis: `celery_task_sent_total`, `_succeeded_total`, `_failed_total`, `celery_task_runtime_*` and `celery_queue_length`. Events are off by default, so settings turn on `CELERY_WORKER_SEND_TASK_EVENTS` and `CELERY_TASK_SEND_SENT_EVENT`.
+- **The monitor role.** `postgres/10-monitor-role.sh` runs once on an empty data volume (the image runs everything in `docker-entrypoint-initdb.d`) and creates the role with `POSTGRES_MONITOR_PASSWORD` from `.env`. It is safe to repeat, and running it again after changing the password in `.env` updates the role. For a database that already exists: `docker compose up -d postgres` (to pass the new variable), then `docker compose exec -T postgres sh /docker-entrypoint-initdb.d/10-monitor-role.sh`. The password also reaches the app containers, because they load `.env` whole. It only grants read access to statistics.
+- **Why `web` is an allowed host.** Prometheus asks for `web:8000`, and Django answers 400 to a Host header it doesn't list. Compose adds `web` to `DJANGO_ALLOWED_HOSTS` for the containers.
+- **Rules.** Four, in `rules.yml`. With no Alertmanager they only show in Alerts and as the `ALERTS` series.
+  - `TargetDown`: a scrape has failed for 2 minutes.
+  - `ConsumerLagHigh`: a group's lag on a topic is above 1,000 for 5 minutes. One batch is 500 messages and a healthy consumer clears one in well under a second, so two batches of lag that lasts 5 minutes means stuck or far behind. The plan said "lag growing", and I first wrote it that way, but a stopped consumer on a quiet topic has a flat lag, so a rising-only rule never fires for it. Testing it by stopping the sink showed that.
+  - `NoSuccessfulSync`: no succeeded run for 15 minutes (the sync runs every 5). It reads the timestamp from `IngestRun`.
+  - `ServerErrorRatioHigh`: more than 5% of responses are 5xx for 5 minutes. With no 5xx at all the numerator has no series, so the expression is empty and the rule stays quiet, which is correct.
+- **Left out.** A custom query counting held advisory locks: the exporter's `extend.query-path` is deprecated, and `IngestRun` status already says a sync is running. OPA's own `/metrics` isn't scraped, because Prometheus isn't on the internal `policy` network, and joining it would defeat the isolation.
+
+### Grafana (Task 9e)
+- **Where.** http://localhost:3000, user `admin`, password `GRAFANA_ADMIN_PASSWORD` from `.env` (required, like the other secrets). Sign-up is off.
+- **Everything is provisioned from files** in `observability/grafana/`, so a fresh `docker compose up` has the datasources and dashboards with no clicking. `provisioning/datasources/` defines Prometheus and ClickHouse with fixed `uid`s that the dashboard JSON names. `provisioning/dashboards/` points Grafana at `dashboards/*.json`. Those files are the source of truth: `allowUiUpdates` is off, so a change made in the browser is lost on restart. To change a dashboard, edit it in the UI, use Share > Export > "Export for sharing externally", and save the JSON over the file.
+- **ClickHouse plugin.** `grafana-clickhouse-datasource@4.25.0` is installed by `GF_PLUGINS_PREINSTALL`, so the first start needs internet. It lands in the `grafana_data` volume, so later starts don't. The datasource talks to ClickHouse's native port 9000 as the same user the app uses. Grafana's admin can run any SQL there. A read-only ClickHouse user would be better and is a known gap.
+- **Three dashboards.**
+  - **OSV pipeline:** freshness (age of the last run, firing alerts, dead letters in range), Kafka lag per group, stage throughput (consumed, results by type, batch p50/p95, batches per minute), then from ClickHouse the issues by reason, issues over time, the latest issues, and the advisory history (versions stored, records with more than one version, the most recently changed).
+  - **OSV API:** requests and responses per second by view and status, the 5xx share, errors by view, p50/p95/p99 latency per view, and OPA calls and latency by operation.
+  - **OSV infrastructure:** Postgres (live rows, size, cache hit, dead tuples, connections, transactions, index versus sequential scans on `advisories_advisory`, rows written), Kafka (brokers up, consumer groups with no members, members per group, messages written per second and in total per topic) and Celery (workers up, queue length, tasks sent, succeeded and failed, runtime).
+  - **Kafka panels and compaction.** "Messages ever written" is each topic's log end offset. It never goes down, because compaction removes old messages but leaves the offsets alone, so it isn't the number of messages still stored. The oldest offset stays 0 for the same reason, which is why there's no "retained" panel. A group with no members is a stopped consumer even when its lag looks fine, which lag alone can't show: the two ClickHouse groups on empty topics have no lag series at all.
+  - **Not covered:** broker internals (request rate, disk, JVM) need a JMX exporter on the broker. Redis, ClickHouse, the Schema Registry and OPA have no panels.
+- **Queries use `$__rate_interval`.** Grafana picks a rate window of at least four scrape intervals, so `rate()` always has samples to work with. A panel that looks empty over 3 hours after a short burst of traffic isn't broken: a one-minute burst can't draw a line at that scale. Try the last 15 minutes.
+- **The ClickHouse panels are empty on a clean feed.** `ingest_issues` has no rows until a record raises an issue or a dead letter. That's expected.
+- **Both stat colours and thresholds are explicit.** A stat with no thresholds would turn red at 80 by Grafana's default, so panels without any use no colour.
+- **Tests.** `tests/integration/test_grafana.py` checks the three dashboards exist, both datasources pass their health check, and every query on every panel runs through Grafana's own API without error. It reads the dashboard files, so a new panel is covered when it's added.
+
 ### Kafka (what's changed since ZooKeeper days)
 - **KRaft.** No ZooKeeper since Kafka 4.0. Brokers elect a controller among themselves (Raft) and keep cluster metadata in an internal log. Our single container is both broker and controller.
 - **Listeners and advertised addresses.** A client connects, then Kafka tells it which address to use from then on. Containers need `kafka:9092` and the host needs `localhost:9094`, so there's a listener for each.
@@ -321,6 +371,20 @@ curl localhost:8081/config/osv.raw.pypi-value
 - **Committed offsets.** The consumer groups `osv-clickhouse-issues` and `osv-clickhouse-dlq` live in Kafka like any other. Restarting ClickHouse resumes from them. It doesn't re-read.
 - **`init.sql` creates, never alters.** It's mounted into the image's init directory and runs once, on an empty data volume. Change a table by hand. That's the same deal as `ensure_topics`.
 
+### Advisory history in ClickHouse (Task 9a)
+- **Why.** Postgres overwrites an advisory in place, and `osv.processed` is compacted, so old versions disappear from both. `advisory_history` keeps every version ClickHouse has seen. History starts when its consumer (`osv-clickhouse-processed`) first reads the topic, so it can't recover what compaction already removed.
+- **Same pattern as issues.** A Kafka-engine table `processed_queue` reads `osv.processed`, and a materialized view inserts into `advisory_history`. Nothing of ours consumes the topic. The record's `details` is skipped, because it's inside `payload`, which is kept in full (ZSTD). 27,300 versions take about 16 MiB compressed.
+- **`ReplacingMergeTree`.** A version is `(ecosystem, osv_id, modified, processor_version)`, the same test the Postgres upsert uses for "unchanged". Rows with an equal key collapse during background merges, so replays and duplicate messages don't invent versions. Until a merge runs duplicates can show, so query with `FINAL`.
+- **`seen_at`** is when ClickHouse first saw a version, not when OSV published it. `modified` is OSV's time.
+- **Looking at it.**
+  ```sql
+  SELECT modified, seen_at, withdrawn, summary FROM advisory_history FINAL
+  WHERE osv_id = 'GHSA-2m34-jcjv-45xf' ORDER BY modified;
+  -- every record with more than one version
+  SELECT osv_id, count() AS versions FROM advisory_history FINAL GROUP BY osv_id HAVING versions > 1;
+  ```
+- **Applying it to a running stack.** `init.sql` only runs on an empty volume, and it's create-if-missing, so run it by hand: `docker compose exec -T clickhouse sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" -n' < clickhouse/init.sql`.
+
 ### Django over ClickHouse (Task 4b)
 - **Two databases.** `DATABASES` has `default` (Postgres) and `clickhouse`. A database router (`config/routers.py`) sends any `ClickhouseModel` to ClickHouse and everything else to Postgres.
 - **Native protocol.** The backend talks to port 9000 through `clickhouse-driver`. Our tests and the Kafka-engine check use HTTP on 8123. Same server, two doors.
@@ -337,16 +401,19 @@ curl localhost:8081/config/osv.raw.pypi-value
 
 ## Documented gaps
 
-- No per-record history, so we can't yet reproduce what an advisory said when a decision was made.
+- Advisory history (`advisory_history`) only covers what ClickHouse has read since it was added, and has no admin page. Nothing links a policy decision to the version it used.
 - GRADLE's rank and DTLA vs DTSA in the priority table we were given are unconfirmed: questions for the team.
 - `ensure_topics` creates missing topics but doesn't change the config of existing ones.
 - A process killed mid-run leaves its `IngestRun` as `running`.
 - Dead letters and issues are in ClickHouse, but their original bytes live only in Kafka (30 days). There's no re-drive, because the failures are data quality, not retries.
-- Sink batch counters (created, updated, unchanged, stale) are in the log lines only. There's no `sink_batches` table.
+- Sink batch counters (created, updated, unchanged, stale) are in the log lines and, since Task 9c, in Prometheus (`osv_pipeline_results_total`). There's no `sink_batches` table.
 - `clickhouse/init.sql` only creates. Changing a table means applying the SQL by hand, and there's no migration tool for ClickHouse.
 - Data-quality findings from the PyPI measurement are in `plan.md`'s gaps. MAL records have no severity, 157 records carry other ecosystems' entries, and range shapes vary.
 - Tombstones (a null value, Kafka's "delete this key") aren't treated specially. The processor would dead-letter one.
 - OPA runs on an isolated network, but a policy can still call `web` with `http.send`, and `opa.runtime()` works (its environment holds nothing secret). Capabilities can't be enforced on the server.
+- `/metrics` is open to anyone who can reach the API port.
+- Grafana reaches ClickHouse as the app's own user, so a Grafana admin can run any SQL there. A read-only user would be safer.
+- Dashboards are provisioned read-only. Edits in the browser are lost on restart, and the JSON is hand-exported.
 - OPA has no healthcheck (distroless image). A down OPA shows as a 503 from the policy endpoints.
 - The processor has no healthcheck, so `docker compose ps` can't tell "running" from "stuck". Its lag is the signal for now.
 
@@ -362,5 +429,5 @@ curl localhost:8081/config/osv.raw.pypi-value
 - [ ] Task 6: policies in Rego, edited in the admin, applied by OPA (6a OPA client, 6b policy admin, 6c policy routes, 6e impact preview done)
 - [x] Task 7: download and incremental sync
 - [x] Task 8: Celery schedule, and a record changing under us
-- [ ] Task 9: metrics and dashboards (Prometheus, Grafana)
+- [x] Task 9: metrics and dashboards (9a history, 9b web, 9c pipeline, 9d Prometheus and exporters, 9e Grafana)
 - [ ] Task 10: docs

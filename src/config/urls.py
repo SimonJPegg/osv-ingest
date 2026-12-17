@@ -19,10 +19,12 @@ from django.contrib import admin
 from django.urls import include, path
 
 from config.health import healthz
+from config.metrics_view import metrics
 
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("healthz", healthz, name="healthz"),
+    path("metrics", metrics, name="metrics"),
     path("api/v1/lookup/", include("advisories.urls")),
     path("api/v1/policy/", include("policies.urls")),
 ]

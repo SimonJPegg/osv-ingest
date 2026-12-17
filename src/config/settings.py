@@ -39,6 +39,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "django.contrib.postgres",
     "clickhouse_backend",
+    "django_prometheus",
     "rest_framework",
     "advisories",
     "ingestion",
@@ -66,6 +67,9 @@ KAFKA_REPLICATION_FACTOR = int(os.environ.get("KAFKA_REPLICATION_FACTOR", "1"))
 # `policy` network can reach it, so the host value in .env is a placeholder.
 OPA_URL = os.environ["OPA_URL"]
 OPA_TIMEOUT_SECONDS = float(os.environ.get("OPA_TIMEOUT_SECONDS", "5"))
+# Where the processor and sink serve /metrics. Each runs in its own container, so one
+# port serves both. Compose publishes nothing: Prometheus scrapes it on the network.
+PIPELINE_METRICS_PORT = int(os.environ.get("PIPELINE_METRICS_PORT", "9100"))
 # How long the admin's impact preview may spend evaluating before it returns a partial
 # table. Gunicorn kills a worker at 30 s, and building the catalog takes about 4 s.
 POLICY_IMPACT_SECONDS = float(os.environ.get("POLICY_IMPACT_SECONDS", "20"))
@@ -84,6 +88,10 @@ CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_TASK_IGNORE_RESULT = True
+# Task events are what the Celery exporter turns into metrics (Task 9d). The worker
+# publishes started/succeeded/failed, and the sender publishes `sent`.
+CELERY_WORKER_SEND_TASK_EVENTS = True
+CELERY_TASK_SEND_SENT_EVENT = True
 CELERY_TIMEZONE = "UTC"
 # Let the worker start before Redis is up, and keep trying, instead of exiting.
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
@@ -99,6 +107,8 @@ CELERY_BEAT_SCHEDULE = {
 AVRO_SCHEMAS_DIR = BASE_DIR.parent / "schemas"
 
 MIDDLEWARE = [
+    # First and last, so the timing covers every other middleware.
+    "django_prometheus.middleware.PrometheusBeforeMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Directly after SecurityMiddleware, so static files are answered before anything
     # else runs. Gunicorn doesn't serve /static/ itself.
@@ -109,6 +119,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "django_prometheus.middleware.PrometheusAfterMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"

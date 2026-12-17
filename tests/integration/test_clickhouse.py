@@ -22,11 +22,12 @@ from ingestion.avro import avro_serialiser, load_schema, registry_client
 from ingestion.kafka import TopicSpec, make_producer
 from ingestion.provisioning import configure_subjects, create_topics
 from ingestion.publish import Outbound, send_and_flush
-from osv_pipeline.messages import DeadLetter, IngestIssue
+from osv_pipeline.messages import DeadLetter, IngestIssue, ProcessedAdvisory
 
 pytestmark = pytest.mark.integration
 
 ROWS_EXPECTED = 3
+HISTORY_ROWS_EXPECTED = 3
 
 
 class Stack(BaseModel):
@@ -50,6 +51,11 @@ class Stack(BaseModel):
     def dlq_topic(self) -> str:
         """Stands in for osv.dlq."""
         return f"test-{self.suffix}.dlq"
+
+    @property
+    def processed_topic(self) -> str:
+        """Stands in for osv.processed."""
+        return f"test-{self.suffix}.processed"
 
 
 def clickhouse(sql: str, *, database: str = "default") -> str:
@@ -79,8 +85,10 @@ def init_statements(stack: Stack) -> list[str]:
     text = (
         text.replace("'osv.issues'", f"'{stack.issues_topic}'")
         .replace("'osv.dlq'", f"'{stack.dlq_topic}'")
+        .replace("'osv.processed'", f"'{stack.processed_topic}'")
         .replace("'osv-clickhouse-issues'", f"'{stack.suffix}-issues'")
         .replace("'osv-clickhouse-dlq'", f"'{stack.suffix}-dlq'")
+        .replace("'osv-clickhouse-processed'", f"'{stack.suffix}-processed'")
     )
     # If the file renames a topic, fail here rather than consume the real one.
     assert "'osv." not in text
@@ -103,6 +111,12 @@ def provision(stack: Stack) -> None:
             partitions=1,
             config={},
             value_schema="dead_letter/v1",
+        ),
+        TopicSpec(
+            name=stack.processed_topic,
+            partitions=1,
+            config={},
+            value_schema="processed_advisory/v1",
         ),
     )
     create_topics(
@@ -157,11 +171,64 @@ def messages(stack: Stack) -> list[Outbound]:
         failed_at=when,
     )
     return [
+        *processed_messages(stack),
         Outbound(topic=stack.issues_topic, key="garbage", value=b"not avro"),
         Outbound(topic=stack.issues_topic, key=issue.osv_id, value=encode_issue(issue)),
         Outbound(topic=stack.dlq_topic, key="BROKEN-1", value=encode_letter(full)),
         Outbound(topic=stack.dlq_topic, key="s", value=encode_letter(sparse)),
     ]
+
+
+def processed_messages(stack: Stack) -> list[Outbound]:
+    """Two versions of one record, the first sent twice, and one sparse record."""
+    encode = avro_serialiser(
+        registry_client(), load_schema("processed_advisory/v1"), stack.processed_topic
+    )
+    first = ProcessedAdvisory(
+        osv_id="GHSA-2m34-jcjv-45xf",
+        ecosystem="PyPI",
+        modified=datetime(2026, 1, 1, tzinfo=UTC),
+        published=datetime(2020, 6, 3, tzinfo=UTC),
+        summary="XSS in Django",
+        schema_version="1.7.3",
+        processor_version=1,
+        payload='{"id": "GHSA-2m34-jcjv-45xf", "v": 1}',
+    )
+    second = first.model_copy(
+        update={
+            "modified": datetime(2026, 2, 1, tzinfo=UTC),
+            "withdrawn": datetime(2026, 2, 1, tzinfo=UTC),
+            "payload": '{"id": "GHSA-2m34-jcjv-45xf", "v": 2}',
+        }
+    )
+    sparse = ProcessedAdvisory(
+        osv_id="MAL-1",
+        ecosystem="PyPI",
+        modified=datetime(2026, 1, 1, tzinfo=UTC),
+        processor_version=1,
+        payload="{}",
+    )
+    return [
+        Outbound(topic=stack.processed_topic, key=f"PyPI/{m.osv_id}", value=encode(m))
+        for m in (first, first, second, sparse)
+    ]
+
+
+def wait_for_history(stack: Stack, timeout: float = 60.0) -> None:
+    """Wait until every distinct processed version has reached advisory_history."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # Distinct, because the duplicate may or may not be collapsed yet.
+        count = int(
+            clickhouse(
+                "SELECT uniqExact(osv_id, modified) FROM advisory_history",
+                database=stack.database,
+            )
+        )
+        if count >= HISTORY_ROWS_EXPECTED:
+            return
+        time.sleep(1)
+    pytest.fail(f"expected processed messages in advisory_history within {timeout}s")
 
 
 def wait_for_rows(stack: Stack, expected: int, timeout: float = 60.0) -> None:
@@ -180,7 +247,7 @@ def wait_for_rows(stack: Stack, expected: int, timeout: float = 60.0) -> None:
 def teardown(stack: Stack) -> None:
     """Drop the database (which stops its consumers), then the topics and subjects."""
     clickhouse(f"DROP DATABASE IF EXISTS {stack.database} SYNC")
-    names = [stack.issues_topic, stack.dlq_topic]
+    names = [stack.issues_topic, stack.dlq_topic, stack.processed_topic]
     admin = AdminClient({"bootstrap.servers": settings.KAFKA_BOOTSTRAP_SERVERS})
     for future in admin.delete_topics(names).values():
         future.result()
@@ -204,6 +271,7 @@ def loaded() -> Iterator[Stack]:
         )
         assert report.complete
         wait_for_rows(stack, ROWS_EXPECTED)
+        wait_for_history(stack)
         yield stack
     finally:
         teardown(stack)
@@ -290,3 +358,49 @@ def test_each_row_records_where_it_was_read_from(loaded: Stack) -> None:
     # The issue is offset 1: the garbage message took offset 0.
     [accepted] = [r for r in issue_rows if r["outcome"] == "accepted"]
     assert int(accepted["kafka_offset"]) == 1
+
+
+def test_every_version_of_a_record_is_kept(loaded: Stack) -> None:
+    versions = rows(
+        "SELECT modified, payload FROM advisory_history FINAL "
+        "WHERE osv_id = 'GHSA-2m34-jcjv-45xf' ORDER BY modified",
+        loaded,
+    )
+
+    assert [v["payload"] for v in versions] == [
+        '{"id": "GHSA-2m34-jcjv-45xf", "v": 1}',
+        '{"id": "GHSA-2m34-jcjv-45xf", "v": 2}',
+    ]
+
+
+def test_the_same_version_delivered_twice_collapses_when_merged(
+    loaded: Stack,
+) -> None:
+    clickhouse("OPTIMIZE TABLE advisory_history FINAL", database=loaded.database)
+
+    [row] = rows(
+        "SELECT count() AS n FROM advisory_history "
+        "WHERE osv_id = 'GHSA-2m34-jcjv-45xf' AND processor_version = 1 "
+        "AND modified = '2026-01-01 00:00:00'",
+        loaded,
+    )
+    assert int(row["n"]) == 1
+
+
+def test_a_version_keeps_its_fields_and_where_it_was_read_from(loaded: Stack) -> None:
+    [row] = rows(
+        "SELECT * FROM advisory_history FINAL "
+        "WHERE osv_id = 'GHSA-2m34-jcjv-45xf' AND modified = '2026-02-01 00:00:00'",
+        loaded,
+    )
+
+    assert (row["summary"], row["schema_version"]) == ("XSS in Django", "1.7.3")
+    assert row["withdrawn"] == "2026-02-01 00:00:00.000000"
+    assert row["kafka_topic"] == loaded.processed_topic
+
+
+def test_a_sparse_version_gets_empty_text_and_null_dates(loaded: Stack) -> None:
+    [row] = rows("SELECT * FROM advisory_history FINAL WHERE osv_id = 'MAL-1'", loaded)
+
+    assert (row["summary"], row["schema_version"]) == ("", "")
+    assert (row["published"], row["withdrawn"]) == (None, None)

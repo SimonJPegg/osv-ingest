@@ -3,6 +3,7 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from prometheus_client import REGISTRY
 
 from policies.exceptions import (
     OpaEvaluationError,
@@ -186,3 +187,39 @@ def test_deny_can_query_another_namespace() -> None:
     client_for(handler).deny("block_x", {})
 
     assert paths == ["/v1/data/scratch/draft/deny", "/v1/data/policies/block_x/deny"]
+
+
+def opa_calls(operation: str) -> float:
+    """How many timed OPA calls of one kind have been recorded so far."""
+    value = REGISTRY.get_sample_value(
+        "osv_opa_request_seconds_count", {"operation": operation}
+    )
+    return value or 0.0
+
+
+@pytest.mark.parametrize(
+    ("operation", "call"),
+    [
+        ("list_policies", lambda c: c.list_policies()),
+        ("delete_policy", lambda c: c.delete_policy("policies/a")),
+        ("put_policy", lambda c: c.put_policy("policies/a", "package x")),
+        ("deny", lambda c: c.deny("a", {})),
+    ],
+)
+def test_each_opa_call_is_timed_under_its_operation(
+    operation: str, call: Callable[[OpaClient], object]
+) -> None:
+    before = opa_calls(operation)
+
+    call(client_for(lambda request: httpx.Response(200, json={})))
+
+    assert opa_calls(operation) == before + 1
+
+
+def test_a_failed_opa_call_is_still_timed() -> None:
+    before = opa_calls("list_policies")
+
+    with pytest.raises(OpaUnavailableError):
+        client_for(refuse_connection).list_policies()
+
+    assert opa_calls("list_policies") == before + 1
