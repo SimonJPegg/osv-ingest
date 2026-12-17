@@ -18,11 +18,11 @@ from confluent_kafka.schema_registry.error import SchemaRegistryError
 from django.conf import settings
 from pydantic import BaseModel, ConfigDict
 
-from ingestion.avro import avro_serialiser, load_schema, registry_client
-from ingestion.kafka import TopicSpec, make_producer
-from ingestion.provisioning import configure_subjects, create_topics
-from ingestion.publish import Outbound, send_and_flush
-from osv_pipeline.messages import DeadLetter, IngestIssue, ProcessedAdvisory
+from messaging.avro import avro_serialiser, load_schema, registry_client
+from messaging.kafka import TopicSpec, make_producer
+from messaging.messages import DeadLetter, IngestIssue, ProcessedAdvisory
+from messaging.provisioning import configure_subjects, create_topics
+from messaging.publish import Outbound, send_and_flush
 
 pytestmark = pytest.mark.integration
 

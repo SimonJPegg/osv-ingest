@@ -4,9 +4,9 @@ from confluent_kafka.admin import AdminClient
 from django.conf import settings
 from django.core.management.base import BaseCommand
 
-from ingestion.avro import registry_client
-from ingestion.kafka import topic_specs
-from ingestion.provisioning import configure_subjects, create_topics
+from messaging.avro import registry_client
+from messaging.kafka import topic_specs
+from messaging.provisioning import configure_subjects, create_topics
 
 
 class Command(BaseCommand):

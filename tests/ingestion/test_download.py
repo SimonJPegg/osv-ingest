@@ -10,7 +10,7 @@ from ingestion.exceptions import BaselineExistsError, ExportDownloadError
 from ingestion.models import IngestRun
 from ingestion.osv_source import OsvSource
 from ingestion.runs import ingest_download
-from tests.ingestion.fakes import FakeProducer
+from tests.messaging.fakes import FakeProducer
 
 pytestmark = pytest.mark.django_db
 
@@ -127,12 +127,13 @@ def test_a_truncated_zip_is_a_failed_run_with_no_cursor() -> None:
     """The download is complete by byte count, but the file isn't a valid zip."""
     whole = export_bytes()
 
-    with pytest.raises(zipfile.BadZipFile):
+    with pytest.raises(ExportDownloadError) as caught:
         download(serve(whole[: len(whole) // 2]))
 
+    assert isinstance(caught.value.__cause__, zipfile.BadZipFile)
     run = IngestRun.objects.get()
     assert (run.status, run.cursor_after) == ("failed", None)
-    assert "BadZipFile" in run.error
+    assert "ExportDownloadError" in run.error
 
 
 def test_a_baseline_blocks_a_download_before_any_request() -> None:

@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
-from osv_pipeline.messages import RawRecord
+from messaging.messages import RawRecord
 
 
 def read_modified(payload: str) -> datetime | None:

@@ -4,11 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from ingestion.exceptions import BaselineExistsError, PublishIncompleteError
+from ingestion.exceptions import BaselineExistsError
 from ingestion.models import IngestRun
 from ingestion.runs import has_baseline, ingest_zip
-from osv_pipeline.messages import RawRecord
-from tests.ingestion.fakes import FakeProducer
+from messaging.exceptions import PublishIncompleteError
+from messaging.messages import RawRecord
+from tests.messaging.fakes import FakeProducer
 
 pytestmark = pytest.mark.django_db
 

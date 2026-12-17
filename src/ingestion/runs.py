@@ -1,17 +1,19 @@
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import BadZipFile
 
 from django.utils import timezone
 from loguru import logger
 
-from ingestion.exceptions import BaselineExistsError, PublishIncompleteError
-from ingestion.kafka import ProducerLike, raw_topic
+from ingestion.exceptions import BaselineExistsError, ExportDownloadError
 from ingestion.models import IngestRun
 from ingestion.osv_source import OsvSource
-from ingestion.publish import PublishOutcome, publish_records
 from ingestion.sources import read_zip_records
-from osv_pipeline.messages import RawRecord
+from messaging.exceptions import PublishIncompleteError
+from messaging.kafka import ProducerLike, raw_topic
+from messaging.messages import RawRecord
+from messaging.publish import PublishOutcome, publish_records
 
 
 def has_baseline(ecosystem: str) -> bool:
@@ -42,14 +44,15 @@ def mark_failed(run: IngestRun, error: str) -> None:
 def _describe_shortfall(outcome: PublishOutcome) -> str:
     """Explain an incomplete publish in the run's error field."""
     return (
-        f"{outcome.failed} failed and {outcome.undelivered} undelivered of "
-        f"{outcome.fetched}; first error: {outcome.first_error or 'none'}"
+        f"{outcome.report.failed} failed and {outcome.report.undelivered} "
+        f"undelivered of {outcome.fetched}; "
+        f"first error: {outcome.report.first_error or 'none'}"
     )
 
 
 def complete_run(run: IngestRun, outcome: PublishOutcome) -> IngestRun:
     """Succeed and set the cursor only if Kafka confirmed every record."""
-    run.fetched, run.published = outcome.fetched, outcome.published
+    run.fetched, run.published = outcome.fetched, outcome.report.published
     if not outcome.complete:
         mark_failed(run, _describe_shortfall(outcome))
         raise PublishIncompleteError()
@@ -113,12 +116,17 @@ def _downloaded_records(
     with TemporaryDirectory() as workdir:
         zip_path = Path(workdir) / "all.zip"
         osv.download_export(ecosystem, zip_path)
-        yield from read_zip_records(
-            zip_path,
-            ecosystem=ecosystem,
-            run_id=run.pk,
-            source=osv.export_url(ecosystem),
-        )
+        try:
+            yield from read_zip_records(
+                zip_path,
+                ecosystem=ecosystem,
+                run_id=run.pk,
+                source=osv.export_url(ecosystem),
+            )
+        # The right length but not a zip is a broken download too, not a new kind of
+        # failure: keep it in the InfrastructureError category the command handles.
+        except BadZipFile as exc:
+            raise ExportDownloadError() from exc
 
 
 def ingest_download(

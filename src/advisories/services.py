@@ -5,7 +5,7 @@ from typing import Any
 from django.db import transaction
 
 from advisories.models import Advisory, AdvisorySource
-from osv_pipeline.messages import ProcessedAdvisory
+from messaging.messages import ProcessedAdvisory
 
 
 class StoreResult(StrEnum):

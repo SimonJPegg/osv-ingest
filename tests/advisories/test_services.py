@@ -6,8 +6,8 @@ import pytest
 
 from advisories.models import Advisory, AdvisorySource
 from advisories.services import StoreResult, store_advisory
-from osv_pipeline.messages import ProcessedAdvisory
-from tests.ingestion.codecs import osv_fixture
+from messaging.messages import ProcessedAdvisory
+from tests.stages.codecs import osv_fixture
 
 pytestmark = pytest.mark.django_db
 

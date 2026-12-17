@@ -43,6 +43,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "advisories",
     "ingestion",
+    "stages",
     "policies",
 ]
 
@@ -88,7 +89,7 @@ CELERY_BROKER_URL = os.environ["CELERY_BROKER_URL"]
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_TASK_IGNORE_RESULT = True
-# Task events are what the Celery exporter turns into metrics (Task 9d). The worker
+# Task events are what the Celery exporter turns into metrics. The worker
 # publishes started/succeeded/failed, and the sender publishes `sent`.
 CELERY_WORKER_SEND_TASK_EVENTS = True
 CELERY_TASK_SEND_SENT_EVENT = True

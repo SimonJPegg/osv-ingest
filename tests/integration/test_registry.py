@@ -7,13 +7,13 @@ from confluent_kafka.schema_registry import Schema, SchemaRegistryClient
 from confluent_kafka.schema_registry.error import SchemaRegistryError
 from pydantic import BaseModel, ConfigDict
 
-from ingestion.avro import (
+from messaging.avro import (
     avro_deserialiser,
     avro_serialiser,
     load_schema,
     registry_client,
 )
-from osv_pipeline.messages import (
+from messaging.messages import (
     DeadLetter,
     IngestIssue,
     ProcessedAdvisory,

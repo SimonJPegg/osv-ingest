@@ -19,6 +19,20 @@ x-app: &app
     DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,web
 
 services:
+  # Runs once per `compose up`: migrations, then topics and schemas. Both are safe to
+  # repeat. Everything that needs a table or a topic waits for it to finish.
+  init:
+    <<: *app
+    command: ["sh", "-c", "python manage.py migrate && python manage.py ensure_topics"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+
   web:
     <<: *app
     networks:
@@ -27,6 +41,8 @@ services:
     ports:
       - "8000:8000"
     depends_on:
+      init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       schema-registry:
@@ -46,6 +62,8 @@ services:
     # docker stop sends SIGTERM; allow time to finish the batch in hand.
     stop_grace_period: 30s
     depends_on:
+      init:
+        condition: service_completed_successfully
       schema-registry:
         condition: service_healthy
 
@@ -56,6 +74,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     depends_on:
+      init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       schema-registry:
@@ -100,6 +120,8 @@ services:
         soft: 262144
         hard: 262144
     depends_on:
+      init:
+        condition: service_completed_successfully
       kafka:
         condition: service_healthy
       schema-registry:
@@ -127,6 +149,8 @@ services:
     # A warm shutdown lets the task in hand finish.
     stop_grace_period: 60s
     depends_on:
+      init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       postgres:

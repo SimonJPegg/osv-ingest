@@ -12,9 +12,15 @@ from django.urls import reverse
 from ingestion.models import IngestionIssue
 from tests.ingestion.clickhouse_ddl import ingest_issues_ddl
 
+# transaction=True because ClickHouse has no transactions. A non-transactional test
+# can't roll it back, so Django flushes every database the test names after it, and
+# that empties Postgres too: the seeded policies go, and a later test that expects them
+# fails. Marked transactional, these tests are sorted after every test that runs inside
+# a transaction (Django's documented order), so nothing that needs the seeds runs on
+# the flushed database.
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.django_db(databases=["default", "clickhouse"]),
+    pytest.mark.django_db(databases=["default", "clickhouse"], transaction=True),
 ]
 
 LIST_URL = "admin:ingestion_ingestionissue_changelist"

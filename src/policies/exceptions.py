@@ -2,6 +2,8 @@
 from django.core.exceptions import ValidationError
 from pydantic import BaseModel, ConfigDict
 
+from osv_errors import InfrastructureError, RequestError, StateError
+
 
 class RegoError(BaseModel):
     """One compile error from OPA, with the line it points at when it gave one."""
@@ -12,21 +14,21 @@ class RegoError(BaseModel):
     row: int | None = None
 
 
-class OpaUnavailableError(Exception):
+class OpaUnavailableError(InfrastructureError):
     """OPA can't be reached or answered unexpectedly, so no verdict is possible."""
 
     def __init__(self) -> None:
         super().__init__("OPA is unavailable")
 
 
-class OpaEvaluationError(Exception):
+class OpaEvaluationError(StateError):
     """A policy failed while running, which must never be read as 'allowed'."""
 
     def __init__(self) -> None:
         super().__init__("a policy failed during evaluation")
 
 
-class RegoCompileError(Exception):
+class RegoCompileError(StateError):
     """OPA refused a policy body; `errors` says where and why."""
 
     def __init__(self, errors: tuple[RegoError, ...]) -> None:
@@ -62,7 +64,7 @@ class PolicyFailedError(OpaEvaluationError):
         self.args = (f"policy {name} failed during evaluation",)
 
 
-class InvalidPreviewRequestError(Exception):
+class InvalidPreviewRequestError(RequestError):
     """A preview request isn't what the panel sends; `reason` is safe to show."""
 
     def __init__(self, reason: str) -> None:
@@ -98,14 +100,7 @@ class PreviewPolicyTooLongError(InvalidPreviewRequestError):
         super().__init__("the policy body is too long to preview")
 
 
-class PreviewInputNotObjectError(InvalidPreviewRequestError):
-    """The input document isn't a JSON object."""
-
-    def __init__(self) -> None:
-        super().__init__("the input must be a JSON object")
-
-
-class ImpactEvaluationError(Exception):
+class ImpactEvaluationError(RequestError):
     """The draft failed on one advisory, so the impact can't be trusted."""
 
     def __init__(self, vulnerability: str) -> None:

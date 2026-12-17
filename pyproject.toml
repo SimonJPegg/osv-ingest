@@ -82,7 +82,7 @@ search-path = ["src", "."]
 
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "config.settings"
-# "." makes tests/ a package, so helpers like tests/ingestion/fakes.py import cleanly.
+# "." makes tests/ a package, so helpers like tests/messaging/fakes.py import cleanly.
 pythonpath = ["src", "."]
 testpaths = ["tests"]
 # whitenoise warns when STATIC_ROOT doesn't exist; on the host nobody runs collectstatic.
@@ -91,6 +91,8 @@ filterwarnings = [
     # django-clickhouse-backend 2.0 still calls create_test_db(serialize=...).
     "ignore:DatabaseCreation.create_test_db:django.utils.deprecation.RemovedInDjango2028Warning",
 ]
-# Integration tests need the compose stack; run them with `pytest -m integration`.
+# Tests that need a service (Postgres, or the compose stack) are marked integration
+# and skipped by default; tests/conftest.py marks every database test. Run them with
+# `pytest -m integration`.
 addopts = ["--cov=src", "--cov-report=term-missing", "--strict-markers", "-m", "not integration"]
-markers = ["integration: needs live Kafka/Schema Registry from docker compose"]
+markers = ["integration: needs Postgres or the live compose stack"]

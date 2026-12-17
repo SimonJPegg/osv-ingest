@@ -9,7 +9,7 @@ from prometheus_client import (
 )
 from prometheus_client.multiprocess import MultiProcessCollector
 
-from ingestion.metrics import IngestRunCollector
+from ingestion.run_metrics import IngestRunCollector
 
 
 def _process_metrics() -> bytes:

@@ -6,17 +6,14 @@ from typing import Any
 import httpx
 import pytest
 
-from ingestion.exceptions import (
-    FeedUnavailableError,
-    NoBaselineError,
-    PublishIncompleteError,
-)
+from ingestion.exceptions import FeedUnavailableError, NoBaselineError
 from ingestion.feed import FeedEntry
 from ingestion.models import IngestRun
 from ingestion.osv_source import OsvSource
 from ingestion.sync import FetchFailure, baseline_cursor, next_cursor, sync_ecosystem
-from osv_pipeline.messages import IngestIssue, RawRecord
-from tests.ingestion.fakes import FakeProducer
+from messaging.exceptions import PublishIncompleteError
+from messaging.messages import IngestIssue, RawRecord
+from tests.messaging.fakes import FakeProducer
 
 pytestmark = pytest.mark.django_db
 

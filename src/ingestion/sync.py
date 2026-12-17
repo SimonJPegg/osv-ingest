@@ -6,19 +6,16 @@ from datetime import UTC, datetime, timedelta
 from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
-from ingestion.exceptions import (
-    NoBaselineError,
-    PublishIncompleteError,
-    RecordFetchError,
-)
+from ingestion.exceptions import NoBaselineError, RecordFetchError
 from ingestion.feed import FeedEntry, MalformedFeedLine, changed_since
-from ingestion.kafka import ProducerLike, issues_topic, raw_topic
 from ingestion.models import IngestRun
 from ingestion.osv_source import OsvSource
-from ingestion.publish import Outbound, PublishOutcome, publish_records, send_and_flush
 from ingestion.runs import complete_run, mark_failed, start_run
 from ingestion.sources import to_raw_record
-from osv_pipeline.messages import IngestIssue, RawRecord
+from messaging.exceptions import PublishIncompleteError
+from messaging.kafka import ProducerLike, issues_topic, raw_topic
+from messaging.messages import IngestIssue, RawRecord
+from messaging.publish import Outbound, PublishOutcome, publish_records, send_and_flush
 
 
 class FetchFailure(BaseModel):

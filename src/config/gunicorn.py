@@ -16,6 +16,9 @@ from prometheus_client import multiprocess
 bind = "0.0.0.0:8000"
 workers = 2
 accesslog = "-"
+# gunicorn 27 opens a control socket under $HOME, and the app user has no home, so
+# it logs a permission error at every start. Nothing here uses the socket.
+control_socket_disable = True
 
 
 def on_starting(server: Arbiter) -> None:

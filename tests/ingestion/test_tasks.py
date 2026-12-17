@@ -8,6 +8,7 @@ from config.celery import app
 from ingestion import tasks  # noqa: F401  (registers the task on the app)
 from ingestion.exceptions import NoBaselineError
 from ingestion.models import IngestRun
+from osv_errors import StateError
 from tests.ingestion.test_locks import hold_on_other_session
 
 
@@ -77,8 +78,11 @@ def test_a_failure_propagates_and_still_releases_the_lock(
     result = run_task("PyPI")
 
     assert result.failed()
-    # Celery wraps exceptions it can't pickle, which these (message in __init__) are.
-    assert result.result.exc_cls_name == "NoBaselineError"
+    # In eager mode Celery can't rebuild a leaf class that takes no arguments, so it
+    # hands back the nearest base it can pickle: the category, with the same message.
+    # (The real worker's log still names the leaf, inside UnpickleableExceptionWrapper.)
+    assert isinstance(result.result, StateError)
+    assert str(result.result) == str(NoBaselineError())
     other, won = hold_on_other_session("PyPI")
     other.close()
     assert won is True

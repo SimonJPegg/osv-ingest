@@ -25,7 +25,5 @@ RUN DJANGO_SECRET_KEY=build-only POSTGRES_DB=build POSTGRES_USER=build \
 COPY schemas/ /app/schemas/
 USER app
 EXPOSE 8000
-# Migrations are deliberately not run here: they run once, as
-# `docker compose run --rm web python manage.py migrate`, or every starting
-# container would race to migrate.
+# Migrations are deliberately not run here: they run once, in an init container from the compose file.
 CMD ["gunicorn", "config.wsgi:application", "--config", "config/gunicorn.py"]
