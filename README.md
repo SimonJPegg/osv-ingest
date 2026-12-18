@@ -1,5 +1,7 @@
 # osv-ingest
 
+[![tests](https://github.com/SimonJPegg/osv-ingest/actions/workflows/tests.yml/badge.svg)](https://github.com/SimonJPegg/osv-ingest/actions/workflows/tests.yml)
+
 Pulls vulnerability data from [osv.dev](https://osv.dev) through Kafka into Postgres, allows testing Rego policies against the pulled data.
 
 ## Why
@@ -126,7 +128,7 @@ flowchart LR
     ISSUES --> CH
     DLQ --> CH
     PROCESSED --> CH
-    kafka -.schemas.-> REG
+    PROCESSED -."schemas for all four topics".-> REG
 
     WEB <--> PG
     WEB --> OPA

@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import urllib.request
 from typing import Any
 
@@ -52,6 +53,16 @@ def test_every_alerting_rule_is_loaded_and_evaluates() -> None:
     assert {name: h for name, h in rules.items() if h != "ok"} == {}
 
 
+def wait_for_series(query: str, timeout_seconds: float = 60) -> list[Any]:
+    """Poll until the query returns a series: Prometheus only scrapes every 15s."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        result = prometheus(f"/api/v1/query?query={query}")["result"]
+        if result or time.monotonic() >= deadline:
+            return result
+        time.sleep(2)
+
+
 def test_pipeline_ingest_and_lag_series_exist_for_the_dashboards_to_use() -> None:
     for query in (
         "osv_pipeline_batches_total",
@@ -60,5 +71,4 @@ def test_pipeline_ingest_and_lag_series_exist_for_the_dashboards_to_use() -> Non
         "pg_stat_user_tables_n_live_tup",
         "celery_worker_up",
     ):
-        result = prometheus(f"/api/v1/query?query={query}")["result"]
-        assert result, f"{query} has no series"
+        assert wait_for_series(query), f"{query} has no series"
